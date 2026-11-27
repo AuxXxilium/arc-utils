@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.6"
+VERSION="1.9.7"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -624,7 +624,7 @@ ensure_bench_file() {
     [ -f "$bench_file" ] && return 0
 
     printf "Downloading bench.mp4...\n"
-    if ! curl -skL "$BENCH_VIDEO_URL" -o "$bench_file" 2>/dev/null || [ ! -f "$bench_file" ]; then
+    if ! curl -fsL "$BENCH_VIDEO_URL" -o "$bench_file" 2>/dev/null || [ ! -f "$bench_file" ]; then
         rm -f "$bench_file" 2>/dev/null
         return 1
     fi

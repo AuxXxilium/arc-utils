@@ -1,0 +1,47 @@
+# SHA256SUMS lists the two files Arc Control downloads and runs as root:
+# arc-bench.sh (Benchmark) and appinstaller (AppInstaller). From 5.0.41 Arc
+# Control runs neither unless it matches its line here, so the list has to
+# follow every change to them. This rewrites it after a push that changed
+# either one, and commits it when it differs.
+#
+# Until this commit lands - normally well under a minute - Arc Control turns
+# the new file down as not matching and runs its bundled benchmark instead;
+# AppInstaller says to try again. raw.githubusercontent.com can serve either
+# file up to five minutes old, so the two may disagree for that long too.
+name: SHA256SUMS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - arc-bench.sh
+      - appinstaller
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sha256sums
+  cancel-in-progress: false
+
+jobs:
+  sums:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write SHA256SUMS
+        run: |
+          sha256sum arc-bench.sh appinstaller > SHA256SUMS
+          cat SHA256SUMS
+          if git diff --quiet -- SHA256SUMS && git ls-files --error-unmatch SHA256SUMS >/dev/null 2>&1; then
+            echo "SHA256SUMS is current"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add SHA256SUMS
+          git commit -m "SHA256SUMS: arc-bench.sh $(grep -m1 '^VERSION=' arc-bench.sh | cut -d'"' -f2), appinstaller [skip ci]"
+          git push

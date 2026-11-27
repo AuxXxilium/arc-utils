@@ -116,3 +116,14 @@ curl -fsSL https://pvetoolkit.xpenology.tech -o /root/arc-toolkit.sh && chmod +x
 ```
 /root/arc-toolkit.sh
 ```
+
+---
+
+## Checksums
+
+`SHA256SUMS` lists `arc-bench.sh` and `appinstaller`. Arc Control (5.0.41 and later) runs either one only if it matches its line there, and a workflow rewrites the file after every push that changes them. To check a copy yourself:
+
+```
+curl -fsSLO https://github.com/AuxXxilium/arc-utils/raw/refs/heads/main/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
