@@ -121,7 +121,11 @@ curl -fsSL https://pvetoolkit.xpenology.tech -o /root/arc-toolkit.sh && chmod +x
 
 ## Checksums
 
-`SHA256SUMS` lists `arc-bench.sh` and `appinstaller`. Arc Control (5.0.41 and later) runs either one only if it matches its line there, and a workflow rewrites the file after every push that changes them. To check a copy yourself:
+`SHA256SUMS` lists `arc-bench.sh` and `appinstaller`. A workflow rewrites the file after every push to main that changes them.
+
+Arc Control 5.0.42 and later does not take either file from main. Each version pins one arc-utils commit and ships that commit's `SHA256SUMS`: it runs the benchmark it was built with and downloads the AppInstaller of that commit, and runs neither unless it matches. A push here changes nothing on a NAS until an Arc Control release moves the pin. arc-bench.sh in turn fetches its test video from a fixed commit and checks it against `BENCH_VIDEO_SHA256`.
+
+To check a copy yourself:
 
 ```
 curl -fsSLO https://github.com/AuxXxilium/arc-utils/raw/refs/heads/main/SHA256SUMS

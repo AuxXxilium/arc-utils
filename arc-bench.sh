@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.7"
+VERSION="1.9.8"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -92,7 +92,11 @@ MT_EXP=1.35
 LOOP_CAL_SINGLE=26000
 LOOP_CAL_MULTI=26000
 
-BENCH_VIDEO_URL="https://github.com/AuxXxilium/arc-utils/raw/refs/heads/main/bench/bench.mp4"
+# The test video, from the commit that added it rather than from main, and
+# taken only with this checksum: ffmpeg parses it as root, so a file swapped on
+# the branch or on the way must never reach it. A new video moves both lines.
+BENCH_VIDEO_URL="https://github.com/AuxXxilium/arc-utils/raw/fcf3b91896fdcb5f6384a5c6a13406a09e114af1/bench/bench.mp4"
+BENCH_VIDEO_SHA256="f78f39603e6774907f2faafabf26a667f4a6fc31769ec304a8a8f7c62d280508"
 SUBMIT_URL="https://arc.auxxxilium.tech/bench"
 FFMPEG_BIN="/var/packages/vcrt/target/bin/ffmpeg"
 
@@ -619,23 +623,41 @@ run_storage_test() {
 
 # ----------------------------------------------------------------------- GPU
 
+# Where the video is kept between runs: the user's own cache directory, not
+# /tmp. A fixed name in /tmp is one any local account can create first - as a
+# file of its own choosing, or as a symlink that root's download would then
+# write through. A directory that is not ours, or is a symlink, is not used;
+# the video then goes to a fresh private directory for this run only.
+bench_file_path() {
+    local dir="${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/arc-bench"
+    # Checked before chmod, which would follow a symlink to wherever it points.
+    mkdir -p -m 700 "$dir" 2>/dev/null
+    if [ -L "$dir" ] || [ ! -d "$dir" ] || [ ! -O "$dir" ] || ! chmod 700 "$dir" 2>/dev/null; then
+        dir=$(mktemp -d 2>/dev/null) || return 1
+    fi
+    printf '%s/bench.mp4' "$dir"
+}
+
+bench_file_ok() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    [ "$(sha256sum "$1" 2>/dev/null | awk '{print $1}')" = "$BENCH_VIDEO_SHA256" ]
+}
+
+# The video, checked against BENCH_VIDEO_SHA256 also when it is already there:
+# a copy that does not match is fetched again, and one that still does not
+# match after that is not used.
 ensure_bench_file() {
-    local bench_file="$1" file_size
-    [ -f "$bench_file" ] && return 0
+    local bench_file="$1"
+    bench_file_ok "$bench_file" && return 0
+    rm -f "$bench_file" "${bench_file}.part" 2>/dev/null
 
     printf "Downloading bench.mp4...\n"
-    if ! curl -fsL "$BENCH_VIDEO_URL" -o "$bench_file" 2>/dev/null || [ ! -f "$bench_file" ]; then
-        rm -f "$bench_file" 2>/dev/null
+    if ! curl -fsL --proto '=https' --proto-redir '=https' "$BENCH_VIDEO_URL" \
+        -o "${bench_file}.part" 2>/dev/null || ! bench_file_ok "${bench_file}.part"; then
+        rm -f "${bench_file}.part" 2>/dev/null
         return 1
     fi
-    # A truncated download still leaves a file behind, and ffmpeg would report
-    # its failure as a benchmark failure rather than a missing input.
-    file_size=$(stat -c%s "$bench_file" 2>/dev/null || stat -f%z "$bench_file" 2>/dev/null)
-    if [ -z "$file_size" ] || [ "$file_size" -lt 1048576 ]; then
-        rm -f "$bench_file" 2>/dev/null
-        return 1
-    fi
-    return 0
+    mv -f "${bench_file}.part" "$bench_file"
 }
 
 # Run one ffmpeg transcode. Sets FFMPEG_SPEED to the reported speed, or leaves
@@ -731,7 +753,7 @@ add_ffmpeg_error() {
 }
 
 run_gpu_benchmark() {
-    local bench_file="/tmp/bench.mp4"
+    local bench_file
 
     if ! command -v "$FFMPEG_BIN" >/dev/null 2>&1; then
         add_row "GPU Benchmark Results" "Status" "VCRT not found, skipped"
@@ -754,8 +776,8 @@ run_gpu_benchmark() {
         return
     fi
 
-    if ! ensure_bench_file "$bench_file"; then
-        add_row "GPU Benchmark Results" "Status" "Could not download the benchmark video"
+    if ! bench_file=$(bench_file_path) || ! ensure_bench_file "$bench_file"; then
+        add_row "GPU Benchmark Results" "Status" "Could not download the benchmark video, or it did not match its checksum"
         return
     fi
 
