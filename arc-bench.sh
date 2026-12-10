@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.9"
+VERSION="1.9.10"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -964,6 +964,18 @@ run_gpu_benchmark() {
                     fi
                 else
                     add_ffmpeg_error "h264_vaapi"
+                fi
+            fi
+
+            # The vendor drivers are separate packages: since vcrt 1.1.7 the
+            # base package carries no Intel driver, and never an AMD one. A
+            # failure without the vendor package is that, before anything
+            # ffmpeg says about it.
+            if [ -z "$speed" ] && [ -z "$note" ]; then
+                if [ "$vendor" = "Intel" ] && [ ! -d /var/packages/vcrt-intel/target ]; then
+                    note="Video Compute Runtime - Intel is not installed"
+                elif [ "$vendor" = "AMD" ] && [ ! -d /var/packages/vcrt-amd/target ]; then
+                    note="Video Compute Runtime - AMD is not installed"
                 fi
             fi
 
