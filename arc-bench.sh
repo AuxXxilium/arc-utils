@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.10"
+VERSION="1.9.11"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -752,87 +752,11 @@ add_ffmpeg_error() {
     errors="${errors:+$errors; }$reason"
 }
 
-# One short line on why a GPU could not be tested, for the report.
-#
-# ffmpeg's reason says which step failed ("iHD_drv_video.so init failed"), not
-# why, and a public benchmark report is usually all there is: nobody can be
-# asked for a log afterwards. So a failed GPU gets the facts that tell the
-# usual causes apart:
-#
-#   - its PCI id, which the model name does not always pin down;
-#   - the kernel driver bound to it, or none (an unknown chip);
-#   - its render node, or none (the driver bound but did not finish);
-#   - for i915, GuC and HuC as debugfs reports them, if it is mounted (on
-#     Meteor/Arrow Lake media does not start without the GuC);
-#   - the first kernel error about the card, with the number of further ones:
-#     a missing firmware file, a GuC that would not load, a wedged GT.
-#
-# Only on failure, and capped, so a working run reports what it always did.
-# The value never looks like "<n>x (<encoder>)", the form the score database
-# reads as a GPU result.
-gpu_diag() {
-    local slot="$1" node="$2" dev id driver uc="" dbg name f st kmsg count out
-    case "$slot" in
-        *:*:*) ;;
-        *) slot="0000:${slot}" ;;
-    esac
-    dev="/sys/bus/pci/devices/$slot"
-
-    id="$(sed 's/^0x//' "$dev/vendor" 2>/dev/null):$(sed 's/^0x//' "$dev/device" 2>/dev/null)"
-    [ "$id" = ":" ] && id="unknown id"
-    driver=""
-    [ -e "$dev/driver" ] && driver=$(basename "$(readlink -f "$dev/driver")" 2>/dev/null)
-
-    if [ "$driver" = "i915" ] && [ -d /sys/kernel/debug/dri ]; then
-        for dbg in /sys/kernel/debug/dri/*; do
-            name=$(cat "$dbg/name" 2>/dev/null)
-            case "$name" in *"$slot"*) ;; *) continue ;; esac
-            for f in guc huc; do
-                st=$(cat "$dbg/gt0/uc/${f}_info" "$dbg/gt/uc/${f}_info" 2>/dev/null |
-                    grep -m1 -i 'status:' | sed 's/.*status:[[:space:]]*//' | tr -cd '[:print:]')
-                [ -n "$st" ] && uc="${uc:+$uc, }$(printf '%s' "$f" | tr 'a-z' 'A-Z' | sed 's/^GUC/GuC/;s/^HUC/HuC/') $st"
-            done
-            break
-        done
-    fi
-
-    # Lines about this card: its PCI address, or the driver's own prefixes
-    # ("[drm] *ERROR*", "NVRM:"); then only the ones that report a problem.
-    kmsg=$(dmesg 2>/dev/null | grep -E "${slot}|\[drm|NVRM|${driver:-no-driver-bound}" |
-        grep -E '[Ee]rror|ERROR|[Ff]ail|FAIL|[Ww]edged|timed out|[Tt]imeout|not supported|[Uu]nsupported|[Mm]issing|[Mm]ismatch|-E[A-Z]{3,}|[Rr]efus|[Cc]annot|[Uu]nable')
-    # Display trouble (a port without a monitor, an eDP link) does not stop
-    # a transcode and is common, so it is left out.
-    kmsg=$(printf '%s\n' "$kmsg" | grep -v -E '\[(ENCODER|CONNECTOR|CRTC|PLANE):|eDP|[Ll]ink training')
-    count=$(printf '%s\n' "$kmsg" | grep -c .)
-    # The most telling line first: the GuC or a wedged GT, then any driver
-    # error, then a firmware file; otherwise the first problem logged.
-    kmsg=$( { printf '%s\n' "$kmsg" | grep -m1 -E 'GuC|[Ww]edged'
-              printf '%s\n' "$kmsg" | grep -m1 -E '\*ERROR\*|NVRM'
-              printf '%s\n' "$kmsg" | grep -m1 -E '[Ff]irmware'
-              printf '%s\n' "$kmsg" | head -n 1; } | grep -m1 . |
-        sed -e 's/^\[[^]]*\][[:space:]]*//' \
-            -e 's/^[a-z0-9_-]* [0-9a-f]\{4\}:[0-9a-f:.]*:[[:space:]]*//' \
-            -e 's/^\[drm[^]]*\][[:space:]]*//' -e 's/^\*ERROR\*[[:space:]]*//' |
-        tr -cd '[:print:]' | sed -e 's/^ *//' -e 's/ *$//')
-    [ ${#kmsg} -gt 110 ] && kmsg="${kmsg:0:107}..."
-    [ "$count" -gt 1 ] && kmsg="$kmsg (+$((count - 1)) more)"
-
-    out="$id, driver ${driver:-none}, ${node:+${node##*/}}"
-    [ -z "$node" ] && out="${out}no render node"
-    [ -n "$uc" ] && out="$out, $uc"
-    if [ -n "$kmsg" ]; then
-        out="$out, kernel: $kmsg"
-    else
-        out="$out, no kernel errors"
-    fi
-    printf '%s' "$out"
-}
-
 run_gpu_benchmark() {
     local bench_file
 
     if ! command -v "$FFMPEG_BIN" >/dev/null 2>&1; then
-        add_row "GPU Benchmark Results" "Status" "VCRT not found, skipped"
+        printf "GPU benchmark skipped: VCRT not found\n"
         return
     fi
 
@@ -848,12 +772,12 @@ run_gpu_benchmark() {
     done < <(list_gpus)
 
     if [ ${#gpus[@]} -eq 0 ]; then
-        add_row "GPU Benchmark Results" "Status" "No compatible GPU detected"
+        printf "GPU benchmark skipped: no compatible GPU detected\n"
         return
     fi
 
     if ! bench_file=$(bench_file_path) || ! ensure_bench_file "$bench_file"; then
-        add_row "GPU Benchmark Results" "Status" "Could not download the benchmark video, or it did not match its checksum"
+        printf "GPU benchmark skipped: could not download the benchmark video, or it did not match its checksum\n"
         return
     fi
 
@@ -995,12 +919,9 @@ run_gpu_benchmark() {
             # with a QSV attempt that also failed should show both reasons.
             [ -n "$errors" ] && note="${note:+$note; }$errors"
             [ -z "$note" ] && note="benchmark failed"
-            add_row "GPU Benchmark Results" "$label" "not possible (${note})"
-            if [ ${#gpus[@]} -gt 1 ]; then
-                add_row "GPU Benchmark Results" "Diagnostics ${index}" "$(gpu_diag "$slot" "$node")"
-            else
-                add_row "GPU Benchmark Results" "Diagnostics" "$(gpu_diag "$slot" "$node")"
-            fi
+            # A GPU without a result is left out of the report: it lists
+            # results only. The reason is shown to whoever runs it.
+            printf "GPU %s: no result (%s)\n" "$label" "$note"
         fi
     done
 }
