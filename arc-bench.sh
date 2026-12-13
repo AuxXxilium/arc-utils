@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.12"
+VERSION="1.9.13"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -764,6 +764,78 @@ gpu_no_result() {
     add_row "GPU Benchmark Results" "$1" "$2"
 }
 
+# One line of facts about a GPU that gave no result, for the report:
+#
+#   drv=<bound kernel driver|none> guc=<status> bootrom=0x.. \
+#   intel_iommu=<value on the kernel command line|none> iommu_group=<n|none>
+#
+# "not possible (<reason>)" says which step failed, not why, and a public
+# report is usually all there is. These tell the usual causes apart: no driver
+# bound, a GuC that did not load (Intel media does not start without it on
+# newer chips; the BootROM code says where it stopped), and a GPU passed into
+# a VM or behind an IOMMU. guc and bootrom are Intel only (i915 or xe, from
+# debugfs, mounted read-only for the read if it is not; n/a when it can not
+# be read). No paths, ids or serials. The 1.9.9 multi-line diagnostics, with
+# kernel log excerpts, stay gone.
+gpu_diag() {
+    local slot="$1" vendor="$2" dev drv grp iommu guc="" boot="" dbg info mounted=""
+    case "$slot" in
+        *:*:*) ;;
+        *) slot="0000:${slot}" ;;
+    esac
+    dev="/sys/bus/pci/devices/$slot"
+
+    drv=none
+    [ -e "$dev/driver" ] && drv=$(basename "$(readlink -f "$dev/driver")" 2>/dev/null)
+    grp=none
+    [ -e "$dev/iommu_group" ] && grp=$(basename "$(readlink -f "$dev/iommu_group")" 2>/dev/null)
+    iommu=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null | sed -n 's/^intel_iommu=//p' | tail -n 1)
+
+    if [ "$vendor" = "Intel" ]; then
+        guc=n/a; boot=n/a
+        case "$drv" in
+            i915|xe)
+                if ! grep -q ' /sys/kernel/debug debugfs ' /proc/mounts 2>/dev/null; then
+                    mount -t debugfs -o ro debugfs /sys/kernel/debug 2>/dev/null && mounted=yes
+                fi
+                for dbg in /sys/kernel/debug/dri/*; do
+                    [ -r "$dbg/name" ] || continue
+                    case "$(cat "$dbg/name" 2>/dev/null)" in
+                        *"$slot"*) ;;
+                        *) continue ;;
+                    esac
+                    info=$(cat "$dbg/gt0/uc/guc_info" 2>/dev/null)
+                    [ -z "$info" ] && info=$(cat "$dbg/i915_guc_load_status" 2>/dev/null)
+                    [ -n "$info" ] || continue
+                    # "status: RUNNING" (i915 5.x+, xe), "load: SUCCESS" (older
+                    # i915), or a line saying it is off or unsupported.
+                    guc=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*status:[[:space:]]*//p' | head -n 1)
+                    [ -z "$guc" ] && guc=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*load:[[:space:]]*//p' | head -n 1)
+                    if [ -z "$guc" ]; then
+                        case "$info" in
+                            *"not supported"*) guc=unsupported ;;
+                            *disabled*) guc=disabled ;;
+                        esac
+                    fi
+                    boot=$(printf '%s\n' "$info" | sed -n 's/.*Bootrom status = *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)
+                    break
+                done
+                [ -n "$mounted" ] && umount /sys/kernel/debug 2>/dev/null
+                ;;
+        esac
+        guc=$(printf '%s' "${guc:-n/a}" | tr 'A-Z ' 'a-z_' | tr -cd 'a-z0-9_/-' | cut -c1-20)
+        boot=$(printf '%s' "${boot:-n/a}" | tr -cd 'a-zA-Z0-9/' | cut -c1-12)
+    fi
+
+    drv=$(printf '%s' "${drv:-none}" | tr -cd 'a-zA-Z0-9_-' | cut -c1-20)
+    iommu=$(printf '%s' "${iommu:-none}" | tr -cd 'a-zA-Z0-9_,-' | cut -c1-20)
+    grp=$(printf '%s' "${grp:-none}" | tr -cd 'a-z0-9' | cut -c1-6)
+
+    printf 'drv=%s' "$drv"
+    [ -n "$guc" ] && printf ' guc=%s bootrom=%s' "$guc" "$boot"
+    printf ' intel_iommu=%s iommu_group=%s' "${iommu:-none}" "${grp:-none}"
+}
+
 run_gpu_benchmark() {
     local bench_file
 
@@ -932,6 +1004,13 @@ run_gpu_benchmark() {
             [ -n "$errors" ] && note="${note:+$note; }$errors"
             [ -z "$note" ] && note="benchmark failed"
             gpu_no_result "$label" "not possible (${note})"
+            # One diagnostics row per GPU without a result; numbered when
+            # there are several GPUs so the rows stay distinct.
+            local diag_key="GPU diag" diag
+            [ ${#gpus[@]} -gt 1 ] && diag_key="GPU diag ${index}"
+            diag=$(gpu_diag "$slot" "$vendor")
+            printf "%s: %s\n" "$diag_key" "$diag"
+            add_row "GPU Benchmark Results" "$diag_key" "$diag"
         fi
     done
 }
