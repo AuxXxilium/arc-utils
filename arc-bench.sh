@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.11"
+VERSION="1.9.12"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -752,11 +752,23 @@ add_ffmpeg_error() {
     errors="${errors:+$errors; }$reason"
 }
 
+# A selected GPU test that produced no result still gets a row saying why.
+#
+# 1.9.11 printed these reasons to the console only, so a run started from Arc
+# Control, whose report and Discord post are built from the rows, showed no GPU
+# section at all: a GPU that failed looked like a GPU test nobody asked for.
+# The value never looks like "<n>x (<encoder>)", the form the score database
+# reads as a GPU result.
+gpu_no_result() {
+    printf "GPU %s: %s\n" "$1" "$2"
+    add_row "GPU Benchmark Results" "$1" "$2"
+}
+
 run_gpu_benchmark() {
     local bench_file
 
     if ! command -v "$FFMPEG_BIN" >/dev/null 2>&1; then
-        printf "GPU benchmark skipped: VCRT not found\n"
+        gpu_no_result "Status" "VCRT not found, skipped"
         return
     fi
 
@@ -772,12 +784,12 @@ run_gpu_benchmark() {
     done < <(list_gpus)
 
     if [ ${#gpus[@]} -eq 0 ]; then
-        printf "GPU benchmark skipped: no compatible GPU detected\n"
+        gpu_no_result "Status" "No compatible GPU detected"
         return
     fi
 
     if ! bench_file=$(bench_file_path) || ! ensure_bench_file "$bench_file"; then
-        printf "GPU benchmark skipped: could not download the benchmark video, or it did not match its checksum\n"
+        gpu_no_result "Status" "Could not download the benchmark video, or it did not match its checksum"
         return
     fi
 
@@ -919,9 +931,7 @@ run_gpu_benchmark() {
             # with a QSV attempt that also failed should show both reasons.
             [ -n "$errors" ] && note="${note:+$note; }$errors"
             [ -z "$note" ] && note="benchmark failed"
-            # A GPU without a result is left out of the report: it lists
-            # results only. The reason is shown to whoever runs it.
-            printf "GPU %s: no result (%s)\n" "$label" "$note"
+            gpu_no_result "$label" "not possible (${note})"
         fi
     done
 }
