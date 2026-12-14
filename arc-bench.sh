@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.15"
+VERSION="1.9.16"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -811,6 +811,13 @@ gpu_diag() {
                     # i915), or a line saying it is off or unsupported.
                     guc=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*status:[[:space:]]*//p' | head -n 1)
                     [ -z "$guc" ] && guc=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*load:[[:space:]]*//p' | head -n 1)
+                    # Not loaded by design is said as such, not as a failure:
+                    # "disabled" (driver default or parameter, older i915's
+                    # "load: NONE"), "unsupported" (no GuC on this GPU).
+                    case "$guc" in
+                        N/A*) guc=unsupported ;;
+                        DISABLED*|NONE*) guc=disabled ;;
+                    esac
                     if [ -z "$guc" ]; then
                         case "$info" in
                             *"not supported"*) guc=unsupported ;;
@@ -846,9 +853,11 @@ gpu_diag() {
 # so a GPU held down by a power or clock limit shows it: a slow result with a
 # low clock is a limit, a slow result at full clock is something else. The
 # two marks are Intel only and always in this order: GuC, then HuC - ✓ when
-# the firmware is running (HuC: authenticated), ✗ when it is not. Either part
-# is left out when it can not be read: no clock reading means no clock, and
-# the marks need debugfs (Intel media does not run well without GuC, and
+# the firmware is running (HuC: authenticated), ✗ when the driver should load
+# it and it is not running. A firmware the driver does not load by design
+# (i915 on Gen9 by default, a GPU without HuC) gets no mark at all. Either
+# part is left out when it can not be read: no clock reading means no clock,
+# and the marks need debugfs (Intel media does not run well without GuC, and
 # without HuC some encoder rate control is missing). It is a row of its own
 # because the score database reads "<label>: <n>x (<encoder>)" as a GPU
 # result, and anything after the encoder would break that line.
@@ -960,34 +969,69 @@ gpu_clock_stop() {
     GPU_CLOCK=$(awk -v m="$peak" 'BEGIN { printf "%.2f GHz", m / 1000 }')
 }
 
-# ok, bad or nothing for one GuC/HuC debugfs file: "status: RUNNING" (i915
-# 5.x+, xe), "load: SUCCESS" (older i915), or a line saying it is disabled.
-# "not supported" and an unreadable file are unknown.
+# ok, bad or nothing for one GuC/HuC debugfs file. ok: "status: RUNNING"
+# (i915 5.x+, xe; HuC: authenticated), "PRELOADED" (xe on a VF, loaded by the
+# host) or "load: SUCCESS" (older i915). Nothing when the driver does not load
+# that firmware by design: "GuC/HuC disabled" or "status: DISABLED" (i915's
+# enable_guc default or parameter, a *_firmware_path=""), "N/A" or "not
+# supported" (the hardware has none, e.g. HuC on xe's render GT), "load: NONE"
+# (older i915, not attempted), and an unreadable file. Any other status
+# (MISSING, ERROR, INIT FAIL, LOAD FAIL, TRANSFERRED, ...) is a firmware the
+# driver wanted that is not running: bad.
 uc_state() {
     local info st
     info=$(cat "$1" 2>/dev/null)
     [ -n "$info" ] || return 0
     st=$(printf '%s\n' "$info" | sed -n -E 's/^[[:space:]]*(status|load):[[:space:]]*//p' | head -n 1)
     case "$st" in
-        RUNNING*|SUCCESS*|running*|success*) printf 'ok' ;;
-        '') case "$info" in
-                *"not supported"*) ;;
-                *disabled*) printf 'bad' ;;
-            esac ;;
+        '') ;;
+        RUNNING*|SUCCESS*|PRELOADED*|running*|success*|preloaded*) printf 'ok' ;;
+        N/A*|n/a*|DISABLED*|disabled*|NONE*|none*) ;;
         *) printf 'bad' ;;
     esac
 }
 
-# The two Intel marks, "<GuC> <HuC>" (see above), or nothing when either can
-# not be read. GuC runs on every GT and must run on all of them; HuC sits on
-# one GT only (the media GT from Meteor Lake on, the others say N/A), so one
-# that runs is enough.
+# Which firmware i915 is set to load on this GPU, from enable_guc (bit 0 GuC
+# submission, bit 1 HuC; GuC is loaded for either): "guc huc", "guc", "none",
+# or nothing when unknown. The per-device value in debugfs is the one in
+# effect: the module parameter stays -1 ("auto") while i915 itself picks the
+# platform default (none before Gen12 and on Tiger/Rocket Lake, HuC only on
+# Alder Lake-S, both from Alder Lake-P/Raptor Lake-S on). The module parameter
+# is only used when it was set explicitly.
+i915_uc_wanted() {
+    local dbg="$1" v=""
+    [ -r "$dbg/i915_params/enable_guc" ] && v=$(cat "$dbg/i915_params/enable_guc" 2>/dev/null)
+    case "$v" in
+        ''|*[!0-9]*) v=$(cat /sys/module/i915/parameters/enable_guc 2>/dev/null) ;;
+    esac
+    case "$v" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ $((v & 2)) -ne 0 ]; then
+        printf 'guc huc'
+    elif [ $((v & 1)) -ne 0 ]; then
+        printf 'guc'
+    else
+        printf 'none'
+    fi
+}
+
+# The Intel marks, "<GuC> <HuC>" (see above). A mark is shown only where the
+# driver is supposed to load that firmware: xe always loads GuC, and HuC where
+# the GPU has one; i915 as enable_guc says. Where it does not (Gen9 on i915's
+# default, a GPU without HuC), there is no mark at all, and also when debugfs
+# can not be read. ✗ is a firmware the driver wanted that is not running. GuC
+# runs on every GT and must run on all of them; HuC sits on one GT only (the
+# media GT from Meteor Lake on, the others say N/A), so one that runs is
+# enough. HuC is never loaded without GuC, so a single mark is always GuC.
 gpu_uc_marks() {
-    local slot="$1" dbg f st guc="" huc="" mounted=""
+    local slot="$1" dbg f st guc="" huc="" mounted="" drv="" wanted=""
     case "$slot" in
         *:*:*) ;;
         *) slot="0000:${slot}" ;;
     esac
+    [ -e "/sys/bus/pci/devices/$slot/driver" ] &&
+        drv=$(basename "$(readlink -f "/sys/bus/pci/devices/$slot/driver")" 2>/dev/null)
     if ! grep -q ' /sys/kernel/debug debugfs ' /proc/mounts 2>/dev/null; then
         mount -t debugfs -o ro debugfs /sys/kernel/debug 2>/dev/null && mounted=yes
     fi
@@ -997,6 +1041,7 @@ gpu_uc_marks() {
             *"$slot"*) ;;
             *) continue ;;
         esac
+        [ "$drv" = "i915" ] && wanted=$(i915_uc_wanted "$dbg")
         for f in "$dbg"/gt*/uc/guc_info "$dbg"/i915_guc_load_status; do
             st=$(uc_state "$f")
             case "$st" in
@@ -1014,9 +1059,14 @@ gpu_uc_marks() {
         break
     done
     [ -n "$mounted" ] && umount /sys/kernel/debug 2>/dev/null
-    [ -n "$guc" ] && [ -n "$huc" ] || return 0
-    printf '%s %s' "$([ "$guc" = ok ] && printf '✓' || printf '✗')" \
-        "$([ "$huc" = ok ] && printf '✓' || printf '✗')"
+    # What i915 is not set to load is never a failure, whatever debugfs says.
+    case "$wanted" in
+        none) guc=""; huc="" ;;
+        guc) huc="" ;;
+    esac
+    [ -n "$guc" ] && guc=$([ "$guc" = ok ] && printf '✓' || printf '✗')
+    [ -n "$huc" ] && huc=$([ "$huc" = ok ] && printf '✓' || printf '✗')
+    printf '%s' "${guc}${guc:+${huc:+ }}${huc}"
 }
 
 run_gpu_benchmark() {
