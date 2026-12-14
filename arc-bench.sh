@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.14"
+VERSION="1.9.15"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -1293,8 +1293,133 @@ cpu_loop_pass() {
     echo $(( (end - start) / 1000000 ))
 }
 
+# ------------------------------------------------------------------ CPU clock
+#
+# The CPU results get one short "CPU state" row under them:
+#
+#   CPU state:           4.80 GHz
+#
+# The highest CPU clock reached while the CPU test ran, across all cores and
+# all samples, so a CPU held down by a power or clock limit shows it: a low
+# single-core score at a low peak is a limit, at full boost it is something
+# else. Read from cpufreq (scaling_cur_freq, else cpuinfo_cur_freq) of every
+# CPU, and only without cpufreq from the "cpu MHz" lines of /proc/cpuinfo.
+#
+# The rule for readings that are not a measurement. Without cpufreq - in a VM
+# and on a host without a cpufreq driver - "cpu MHz" is the fixed TSC or base
+# clock: the same on every core and in every sample. And a table driver
+# (acpi-cpufreq) on older kernels reports the P-state it asked for, not the
+# clock it got; with turbo that is the base clock + 1 MHz, a marker, not a
+# speed. A real measurement moves (cores differ, the clock rises from idle as
+# the test starts) and lands on arbitrary kHz values. So the row is printed
+# only when
+#   - the readings changed at least once during the test, and
+#   - the peak is not exactly one of the driver's own table frequencies
+#     (scaling_available_frequencies, which only table drivers have).
+# Readings that never change, table values, no reading, 0 and anything above
+# 10 GHz (single readings above 10 GHz are skipped as glitches) print no row:
+# better no row than a constant that reads like a boost clock.
+#
+# Sampled twice a second, one awk per sample, so the sampler costs the score
+# nothing measurable. It is its own row because the score database reads the
+# "Single Core" and "Multi Core" rows, and "CPU state:" matches neither them
+# nor the "CPU:" model row.
+
+# Start sampling the CPU clock in the background; cpu_clock_stop ends it. The
+# sampler also ends on its own when the bench does.
+CPU_CLOCK_PID=""
+CPU_CLOCK_FILE=""
+cpu_clock_start() {
+    local parent=$$ mult=1 pause=1 f files=()
+    CPU_CLOCK_PID=""; CPU_CLOCK_FILE=""
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do
+        [ -r "$f" ] && files+=("$f")
+    done
+    if [ ${#files[@]} -eq 0 ]; then
+        for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_cur_freq; do
+            [ -r "$f" ] && files+=("$f")
+        done
+    fi
+    if [ ${#files[@]} -eq 0 ]; then
+        grep -q '^cpu MHz' /proc/cpuinfo 2>/dev/null || return 0
+        files=(/proc/cpuinfo); mult=1000
+    fi
+    # A sleep without fractions would turn 0.5 into a busy loop.
+    sleep 0.01 2>/dev/null && pause=0.5
+    CPU_CLOCK_FILE=$(mktemp 2>/dev/null) || { CPU_CLOCK_FILE=""; return 0; }
+    (
+        # Killed while asleep: end the sleep too, so nothing is left running.
+        sp=""
+        trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0' TERM
+        hi=0 lo=0
+        while kill -0 "$parent" 2>/dev/null; do
+            # "<highest> <lowest>" in kHz over all cores of this sample.
+            r=$(awk -v m="$mult" '
+                m == 1 || /^cpu MHz/ {
+                    v = int($NF * m + 0.5)
+                    if (v < 1 || v > 10000000) next
+                    if (v > hi) hi = v
+                    if (lo == 0 || v < lo) lo = v
+                }
+                END { if (hi > 0) printf "%d %d\n", hi, lo }' "${files[@]}" 2>/dev/null)
+            h=${r% *}; l=${r#* }
+            case "$h$l" in
+                ''|*[!0-9]*) ;;
+                *)
+                    changed=0
+                    [ "$h" -gt "$hi" ] && hi=$h && changed=1
+                    { [ "$lo" -eq 0 ] || [ "$l" -lt "$lo" ]; } && lo=$l && changed=1
+                    [ "$changed" = 1 ] && printf '%s %s\n' "$hi" "$lo" > "$CPU_CLOCK_FILE"
+                    ;;
+            esac
+            sleep "$pause" 2>/dev/null &
+            sp=$!
+            wait "$sp" 2>/dev/null
+            sp=""
+        done
+    ) &
+    CPU_CLOCK_PID=$!
+}
+
+# Stop the sampler and set CPU_CLOCK to the peak as "4.80 GHz", or to nothing
+# by the rule above. Called in the main shell, like gpu_clock_stop.
+CPU_CLOCK=""
+cpu_clock_stop() {
+    local hi="" lo="" f
+    CPU_CLOCK=""
+    if [ -n "$CPU_CLOCK_PID" ]; then
+        { kill "$CPU_CLOCK_PID"; wait "$CPU_CLOCK_PID"; } 2>/dev/null
+    fi
+    [ -n "$CPU_CLOCK_FILE" ] && read -r hi lo < "$CPU_CLOCK_FILE" 2>/dev/null
+    [ -n "$CPU_CLOCK_FILE" ] && rm -f "$CPU_CLOCK_FILE"
+    CPU_CLOCK_PID=""; CPU_CLOCK_FILE=""
+    case "$hi$lo" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$hi" -ge 1 ] && [ "$hi" -le 10000000 ] || return 0
+    # Never changed: a static clock, not a measurement.
+    [ "$hi" -ne "$lo" ] || return 0
+    # The driver's own table value: what it asked for, not what it got.
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_available_frequencies; do
+        [ -r "$f" ] || continue
+        case " $(cat "$f" 2>/dev/null) " in
+            *" $hi "*) return 0 ;;
+        esac
+    done
+    CPU_CLOCK=$(awk -v k="$hi" 'BEGIN { printf "%.2f GHz", k / 1000000 }')
+}
+
+# Stop the sampler and add the "CPU state" row when there is a clock.
+cpu_clock_row() {
+    cpu_clock_stop
+    [ -n "$CPU_CLOCK" ] || return 0
+    printf "CPU state: %s\n" "$CPU_CLOCK"
+    add_row "CPU Benchmark Results" "CPU state" "$CPU_CLOCK"
+}
+
 run_cpu_benchmark() {
     printf "Running CPU benchmark...\n"
+    cpu_clock_start
 
     local have_openssl="no" hash_single hash_multi
     command -v openssl >/dev/null 2>&1 && have_openssl="yes"
@@ -1314,6 +1439,7 @@ run_cpu_benchmark() {
             [ "$CPU_SCORE_MULTI" -lt "$CPU_SCORE_SINGLE" ] && CPU_SCORE_MULTI=$CPU_SCORE_SINGLE
             add_row "CPU Benchmark Results" "Single Core" "$CPU_SCORE_SINGLE"
             add_row "CPU Benchmark Results" "Multi Core" "$CPU_SCORE_MULTI"
+            cpu_clock_row
             return 0
         fi
     fi
@@ -1348,6 +1474,7 @@ run_cpu_benchmark() {
     else
         add_row "CPU Benchmark Results" "Error" "Benchmark timing failed"
     fi
+    cpu_clock_row
 }
 
 # ------------------------------------------------------------ system summary
