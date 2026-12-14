@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.13"
+VERSION="1.9.14"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -836,6 +836,189 @@ gpu_diag() {
     printf ' intel_iommu=%s iommu_group=%s' "${iommu:-none}" "${grp:-none}"
 }
 
+# ------------------------------------------------------- GPU clock and GuC/HuC
+#
+# A GPU with a result gets one short "GPU state" row under it:
+#
+#   GPU state:           1.20 GHz ✓ ✓
+#
+# The clock is the highest actual GPU clock sampled while the transcode ran,
+# so a GPU held down by a power or clock limit shows it: a slow result with a
+# low clock is a limit, a slow result at full clock is something else. The
+# two marks are Intel only and always in this order: GuC, then HuC - ✓ when
+# the firmware is running (HuC: authenticated), ✗ when it is not. Either part
+# is left out when it can not be read: no clock reading means no clock, and
+# the marks need debugfs (Intel media does not run well without GuC, and
+# without HuC some encoder rate control is missing). It is a row of its own
+# because the score database reads "<label>: <n>x (<encoder>)" as a GPU
+# result, and anything after the encoder would break that line.
+
+# Where the GPU's actual clock is read, as "<kind> <source>" or nothing.
+#
+# Intel xe: the GT that carries the video engines. From Meteor Lake on that is
+# the separate media GT (gt1), which runs the whole transcode while the render
+# GT (gt0) sits idle at 0 MHz; on older chips it is the only GT. i915: the
+# media GT (gt/gt1) when there is one, else the GPU's own gt_act_freq_mhz.
+# AMD: the current graphics clock level of pp_dpm_sclk (the line marked *).
+# NVIDIA: nvidia-smi's clocks.gr for this card.
+gpu_clock_source() {
+    local slot="$1" vendor="$2" dev gt card src=""
+    case "$slot" in
+        *:*:*) ;;
+        *) slot="0000:${slot}" ;;
+    esac
+    dev="/sys/bus/pci/devices/$slot"
+    case "$vendor" in
+        Intel)
+            for gt in "$dev"/tile0/gt*; do
+                [ -r "$gt/freq0/act_freq" ] || continue
+                [ -z "$src" ] && src="$gt/freq0/act_freq"
+                if ls "$gt/engines" 2>/dev/null | grep -q '^vcs'; then
+                    src="$gt/freq0/act_freq"
+                    break
+                fi
+            done
+            if [ -z "$src" ]; then
+                for card in "$dev"/drm/card*; do
+                    if [ -r "$card/gt/gt1/rps_act_freq_mhz" ]; then
+                        src="$card/gt/gt1/rps_act_freq_mhz"
+                    elif [ -r "$card/gt_act_freq_mhz" ]; then
+                        src="$card/gt_act_freq_mhz"
+                    fi
+                    [ -n "$src" ] && break
+                done
+            fi
+            [ -n "$src" ] && printf 'file %s' "$src"
+            ;;
+        AMD)
+            [ -r "$dev/pp_dpm_sclk" ] && printf 'sclk %s' "$dev/pp_dpm_sclk"
+            ;;
+        NVIDIA)
+            command -v nvidia-smi >/dev/null 2>&1 && printf 'nvsmi %s' "$slot"
+            ;;
+    esac
+}
+
+# One reading in MHz, or nothing.
+gpu_clock_read() {
+    case "$1" in
+        file) cat "$2" 2>/dev/null ;;
+        sclk) awk '/\*/ { gsub(/[^0-9]/, "", $2); print $2; exit }' "$2" 2>/dev/null ;;
+        # nvidia-smi writes the bus id with an 8-digit domain (00000000:01:00.0).
+        nvsmi) nvidia-smi --query-gpu=pci.bus_id,clocks.gr --format=csv,noheader,nounits 2>/dev/null |
+                   awk -F', *' -v s="$2" 'function n(x) { x = tolower(x); sub(/^0+/, "", x); return x }
+                                         n($1) == n(s) { print $2; exit }' ;;
+    esac
+}
+
+# Start sampling the GPU's clock in the background; gpu_clock_stop ends it.
+# The sampler also ends on its own when the bench does, so a cancelled run
+# leaves nothing behind.
+GPU_CLOCK_PID=""
+GPU_CLOCK_FILE=""
+gpu_clock_start() {
+    local src kind pause=0.2 parent=$$
+    GPU_CLOCK_PID=""; GPU_CLOCK_FILE=""
+    src=$(gpu_clock_source "$1" "$2")
+    [ -n "$src" ] || return 0
+    kind="${src%% *}"; src="${src#* }"
+    [ "$kind" = "nvsmi" ] && pause=0.5
+    GPU_CLOCK_FILE=$(mktemp 2>/dev/null) || { GPU_CLOCK_FILE=""; return 0; }
+    (
+        peak=0
+        while kill -0 "$parent" 2>/dev/null; do
+            v=$(gpu_clock_read "$kind" "$src")
+            case "$v" in
+                ''|*[!0-9]*) ;;
+                *) [ "$v" -gt "$peak" ] && peak=$v && printf '%s\n' "$peak" > "$GPU_CLOCK_FILE" ;;
+            esac
+            sleep "$pause" 2>/dev/null || sleep 1
+        done
+    ) &
+    GPU_CLOCK_PID=$!
+}
+
+# Stop the sampler and set GPU_CLOCK to the peak as "1.20 GHz", or to nothing
+# when there was no plausible reading (none, 0, or above 10 GHz). Called in
+# the main shell, not in $(...): only the shell that started the sampler can
+# wait for it, and bash reports a job it did not wait for as "Terminated",
+# with the sampler's code, in the output.
+GPU_CLOCK=""
+gpu_clock_stop() {
+    local peak=""
+    GPU_CLOCK=""
+    if [ -n "$GPU_CLOCK_PID" ]; then
+        { kill "$GPU_CLOCK_PID"; wait "$GPU_CLOCK_PID"; } 2>/dev/null
+    fi
+    [ -n "$GPU_CLOCK_FILE" ] && read -r peak < "$GPU_CLOCK_FILE" 2>/dev/null
+    [ -n "$GPU_CLOCK_FILE" ] && rm -f "$GPU_CLOCK_FILE"
+    GPU_CLOCK_PID=""; GPU_CLOCK_FILE=""
+    case "$peak" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$peak" -ge 1 ] && [ "$peak" -le 10000 ] || return 0
+    GPU_CLOCK=$(awk -v m="$peak" 'BEGIN { printf "%.2f GHz", m / 1000 }')
+}
+
+# ok, bad or nothing for one GuC/HuC debugfs file: "status: RUNNING" (i915
+# 5.x+, xe), "load: SUCCESS" (older i915), or a line saying it is disabled.
+# "not supported" and an unreadable file are unknown.
+uc_state() {
+    local info st
+    info=$(cat "$1" 2>/dev/null)
+    [ -n "$info" ] || return 0
+    st=$(printf '%s\n' "$info" | sed -n -E 's/^[[:space:]]*(status|load):[[:space:]]*//p' | head -n 1)
+    case "$st" in
+        RUNNING*|SUCCESS*|running*|success*) printf 'ok' ;;
+        '') case "$info" in
+                *"not supported"*) ;;
+                *disabled*) printf 'bad' ;;
+            esac ;;
+        *) printf 'bad' ;;
+    esac
+}
+
+# The two Intel marks, "<GuC> <HuC>" (see above), or nothing when either can
+# not be read. GuC runs on every GT and must run on all of them; HuC sits on
+# one GT only (the media GT from Meteor Lake on, the others say N/A), so one
+# that runs is enough.
+gpu_uc_marks() {
+    local slot="$1" dbg f st guc="" huc="" mounted=""
+    case "$slot" in
+        *:*:*) ;;
+        *) slot="0000:${slot}" ;;
+    esac
+    if ! grep -q ' /sys/kernel/debug debugfs ' /proc/mounts 2>/dev/null; then
+        mount -t debugfs -o ro debugfs /sys/kernel/debug 2>/dev/null && mounted=yes
+    fi
+    for dbg in /sys/kernel/debug/dri/*; do
+        [ -r "$dbg/name" ] || continue
+        case "$(cat "$dbg/name" 2>/dev/null)" in
+            *"$slot"*) ;;
+            *) continue ;;
+        esac
+        for f in "$dbg"/gt*/uc/guc_info "$dbg"/i915_guc_load_status; do
+            st=$(uc_state "$f")
+            case "$st" in
+                ok) [ -z "$guc" ] && guc=ok ;;
+                bad) guc=bad ;;
+            esac
+        done
+        for f in "$dbg"/gt*/uc/huc_info "$dbg"/i915_huc_load_status; do
+            st=$(uc_state "$f")
+            case "$st" in
+                ok) huc=ok ;;
+                bad) [ "$huc" = ok ] || huc=bad ;;
+            esac
+        done
+        break
+    done
+    [ -n "$mounted" ] && umount /sys/kernel/debug 2>/dev/null
+    [ -n "$guc" ] && [ -n "$huc" ] || return 0
+    printf '%s %s' "$([ "$guc" = ok ] && printf '✓' || printf '✗')" \
+        "$([ "$huc" = ok ] && printf '✓' || printf '✗')"
+}
+
 run_gpu_benchmark() {
     local bench_file
 
@@ -869,6 +1052,7 @@ run_gpu_benchmark() {
     # without exposing PCI slots.
     local -A name_count=() name_seen=()
     local entry slot vendor model label node speed encoder used_encoder note errors index=0
+    local clock marks state state_key
     for entry in "${gpus[@]}"; do
         IFS='|' read -r slot vendor model <<< "$entry"
         label="$vendor ${model:-GPU}"
@@ -888,6 +1072,7 @@ run_gpu_benchmark() {
 
         speed=""; used_encoder=""; note=""; errors=""
         node=$(render_node_for_slot "$slot")
+        gpu_clock_start "$slot" "$vendor"
 
         if [ "$vendor" = "NVIDIA" ]; then
             if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -996,8 +1181,22 @@ run_gpu_benchmark() {
             fi
         fi
 
+        gpu_clock_stop
+        clock="$GPU_CLOCK"
+
         if [ -n "$speed" ]; then
             add_row "GPU Benchmark Results" "$label" "${speed} (${used_encoder})"
+            # The clock and the Intel GuC/HuC marks, each only when read;
+            # numbered like the diagnostics row when there are several GPUs.
+            marks=""
+            [ "$vendor" = "Intel" ] && marks=$(gpu_uc_marks "$slot")
+            state="${clock}${clock:+${marks:+ }}${marks}"
+            if [ -n "$state" ]; then
+                state_key="GPU state"
+                [ ${#gpus[@]} -gt 1 ] && state_key="GPU state ${index}"
+                printf "%s: %s\n" "$state_key" "$state"
+                add_row "GPU Benchmark Results" "$state_key" "$state"
+            fi
         else
             # What ffmpeg said goes after any note: "no VAAPI render device"
             # with a QSV attempt that also failed should show both reasons.
