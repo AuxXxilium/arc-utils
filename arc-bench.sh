@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.17"
+VERSION="1.9.18"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -861,6 +861,8 @@ gpu_diag() {
 # without HuC some encoder rate control is missing). It is a row of its own
 # because the score database reads "<label>: <n>x (<encoder>)" as a GPU
 # result, and anything after the encoder would break that line.
+# On Intel it also says how busy the busiest engine was, and a throttle
+# reason when the hardware named one (see "Intel load in GPU state" below).
 
 # Where the GPU's actual clock is read, as "<kind> <source>" or nothing.
 #
@@ -967,6 +969,252 @@ gpu_clock_stop() {
     esac
     [ "$peak" -ge 1 ] && [ "$peak" -le 10000 ] || return 0
     GPU_CLOCK=$(awk -v m="$peak" 'BEGIN { printf "%.2f GHz", m / 1000 }')
+}
+
+# ------------------------------------------------- Intel load in GPU state
+#
+# On an Intel GPU the "GPU state" row also carries, read while the transcode
+# ran:
+#
+#   GPU state:           1.30 GHz ✓ ✓ · load 60% · limit pl1
+#
+# - "load <n>%": the busy share of the busiest engine class over the ffmpeg
+#   process, from its DRM fdinfo (xe drm-cycles against drm-total-cycles,
+#   i915 drm-engine in ns against wall time), 100% being one engine busy the
+#   whole time. That is the video engines (vcs) on chips that encode H.264
+#   there, the render engine (rcs) on older ones; the class is not named. A
+#   slow result with a load near 100% is the engine's limit; a low load is
+#   time lost outside the GPU (CPU, waits).
+# - "limit pl1+thermal": only when the hardware named a throttle reason while
+#   the GT whose clock is shown ran (xe freq0/throttle, i915
+#   throttle_reason_*).
+#
+# Each part is left out when it can not be read. The row still starts with
+# the clock as "<n> GHz", the form the score database stores.
+
+# GD_TST (throttle status file) and GD_TPRE (prefix of the throttle reason
+# files) for the GT whose clock file is $1.
+GD_TST=""; GD_TPRE=""
+gpu_detail_gt() {
+    local act="$1" dir
+    GD_TST=""; GD_TPRE=""
+    dir=${act%/*}
+    case "$act" in
+        */freq0/act_freq)
+            GD_TST="$dir/throttle/status"; GD_TPRE="$dir/throttle/reason_" ;;
+        */rps_act_freq_mhz)
+            GD_TST="$dir/throttle_reason_status"; GD_TPRE="$dir/throttle_reason_" ;;
+        */gt_act_freq_mhz)
+            if [ -r "$dir/gt/gt0/throttle_reason_status" ]; then
+                GD_TST="$dir/gt/gt0/throttle_reason_status"; GD_TPRE="$dir/gt/gt0/throttle_reason_"
+            fi ;;
+    esac
+    return 0
+}
+
+# GD_FOUND: the pid of an ffmpeg below process $1 (the bench), or nothing.
+# VCRT's bin/ffmpeg is a script that execs ffmpeg.bin, so the script and the
+# binary are one process ("ffmpeg", then "ffmpeg.bin"). Builtins only: it
+# runs in the sampler, next to the transcode it measures.
+gpu_detail_find() {
+    local p c q n line
+    local -a st
+    GD_FOUND=""
+    for p in /proc/[0-9]*; do
+        c=""
+        read -r c 2>/dev/null < "$p/comm" || continue
+        case "$c" in
+            ffmpeg*) ;;
+            *) continue ;;
+        esac
+        q=${p#/proc/}; n=0
+        while [ "$n" -lt 8 ] && [ -n "$q" ] && [ "$q" != 0 ] && [ "$q" != 1 ]; do
+            # The parent is the second field after the comm in stat.
+            line=""
+            read -r line 2>/dev/null < "/proc/$q/stat"
+            q=""
+            case "$line" in
+                *") "*) set -f; st=(${line##*) }); set +f; q=${st[1]} ;;
+            esac
+            [ "$q" = "$1" ] && { GD_FOUND=${p#/proc/}; return 0; }
+            n=$((n + 1))
+        done
+    done
+    return 0
+}
+
+# GD_SNAP for process $1 and PCI device $2: "<uptime cs>" and one
+# "<class>:<busy>:<total>:<capacity>" per engine class (xe: busy and total in
+# GPU cycles; i915: busy in ns, total "-"). DRM clients are counted once even
+# when several fds share one. Builtins only, like gpu_detail_find.
+gpu_detail_snap() {
+    local pid="$1" pdev="$2" up rest line f k v drv cid dev ids=" " tmp kv cls all
+    local -A busy=() tot=() cap=()
+    GD_SNAP=""
+    read -r up rest < /proc/uptime || return 1
+    up=${up/./}
+    [ -d "/proc/$pid" ] || return 1
+    GD_SNAP="$((10#$up))"
+    for f in /proc/"$pid"/fdinfo/*; do
+        # DRM nodes are character devices; pipes, sockets and files are not.
+        [ -c "/proc/$pid/fd/${f##*/}" ] || continue
+        drv=""; cid=""; dev=""; tmp=""; all=""
+        # In one read: a line-wise read seeks back after each line, and procfs
+        # then writes the file anew, with counters of other lengths, so lines
+        # go missing. With no delimiter to find, read takes it byte by byte.
+        IFS= read -r -d '' all 2>/dev/null < "$f"
+        while [ -n "$all" ]; do
+            line=${all%%$'\n'*}
+            [ "$line" = "$all" ] && all="" || all=${all#*$'\n'}
+            k=${line%%:*}; v=${line#*:}
+            v=${v#"${v%%[![:space:]]*}"}; v=${v%% *}
+            case "$k" in
+                drm-driver) drv=$v ;;
+                drm-client-id) cid=$v ;;
+                drm-pdev) dev=$v ;;
+                drm-engine-capacity-*|drm-cycles-*|drm-total-cycles-*|drm-engine-*) tmp="$tmp ${k#drm-}=$v" ;;
+            esac
+        done
+        case "$drv" in
+            i915|xe) ;;
+            *) continue ;;
+        esac
+        [ -n "$dev" ] && [ "$dev" != "$pdev" ] && continue
+        case "$ids" in
+            *" $cid "*) continue ;;
+        esac
+        ids="$ids$cid "
+        for kv in $tmp; do
+            k=${kv%%=*}; v=${kv#*=}
+            case "$v" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            case "$k" in
+                engine-capacity-*) cls=${k#engine-capacity-}; cap[$cls]=$v ;;
+                total-cycles-*) cls=${k#total-cycles-}; [ "$v" -gt "${tot[$cls]:-0}" ] && tot[$cls]=$v ;;
+                cycles-*) cls=${k#cycles-}; busy[$cls]=$(( ${busy[$cls]:-0} + v )) ;;
+                engine-*) cls=${k#engine-}; busy[$cls]=$(( ${busy[$cls]:-0} + v )); tot[$cls]=- ;;
+            esac
+        done
+    done
+    for cls in "${!busy[@]}"; do
+        GD_SNAP="$GD_SNAP $cls:${busy[$cls]}:${tot[$cls]:--}:${cap[$cls]:-1}"
+    done
+    return 0
+}
+
+# Start the sampler for GPU $1 (PCI slot) of vendor $2; gpu_detail_stop ends
+# it. Intel only. Like the clock sampler, it ends on its own with the bench.
+GPU_DETAIL_PID=""
+GPU_DETAIL_FILE=""
+gpu_detail_start() {
+    local slot="$1" parent=$$ src act=""
+    GPU_DETAIL_PID=""; GPU_DETAIL_FILE=""; GD_TST=""; GD_TPRE=""
+    [ "$2" = "Intel" ] || return 0
+    case "$slot" in
+        *:*:*) ;;
+        *) slot="0000:${slot}" ;;
+    esac
+    src=$(gpu_clock_source "$slot" "$2")
+    [ "${src%% *}" = "file" ] && act="${src#* }"
+    [ -n "$act" ] && gpu_detail_gt "$act"
+    GPU_DETAIL_FILE=$(mktemp 2>/dev/null) || { GPU_DETAIL_FILE=""; return 0; }
+    (
+        local v s r lim="" pid="" efirst="" last=""
+        while kill -0 "$parent" 2>/dev/null; do
+            # Throttle reasons only count while the GT runs: an idle GT's
+            # limits say nothing about the transcode.
+            v=""
+            [ -n "$act" ] && [ -n "$GD_TST" ] && read -r v 2>/dev/null < "$act"
+            case "$v" in
+                ''|*[!0-9]*|0) ;;
+                *)
+                    s=""
+                    read -r s 2>/dev/null < "$GD_TST"
+                    if [ "$s" = 1 ]; then
+                        for r in pl1 pl2 pl4 thermal prochot ratl vr_thermalert vr_tdc; do
+                            s=""
+                            read -r s 2>/dev/null < "$GD_TPRE$r"
+                            [ "$s" = 1 ] || continue
+                            case "+$lim+" in
+                                *"+$r+"*) ;;
+                                *) lim="${lim:+$lim+}$r" ;;
+                            esac
+                        done
+                    fi ;;
+            esac
+            # The ffmpeg that runs now; a new one (a VAAPI run after a failed
+            # QSV run) starts the measurement over, so it covers the run that
+            # gave the result.
+            [ -n "$pid" ] && [ ! -d "/proc/$pid" ] && pid=""
+            if [ -z "$pid" ]; then
+                gpu_detail_find "$parent"
+                if [ -n "$GD_FOUND" ]; then
+                    pid=$GD_FOUND; efirst=""; last=""
+                fi
+            fi
+            if [ -n "$pid" ] && gpu_detail_snap "$pid" "$slot"; then
+                # Engine figures start with the first reading that has them.
+                if [ "${GD_SNAP#* }" != "$GD_SNAP" ]; then
+                    [ -z "$efirst" ] && efirst=$GD_SNAP
+                    last=$GD_SNAP
+                fi
+            fi
+            printf 'lim %s\nefirst %s\nlast %s\n' "${lim:--}" "$efirst" "$last" > "$GPU_DETAIL_FILE"
+            sleep 0.2 2>/dev/null || sleep 1
+        done
+    ) &
+    GPU_DETAIL_PID=$!
+}
+
+# Stop the sampler and set GPU_LOAD to the " · load ..% · limit .." parts,
+# each only when read, or to nothing. Called in the main shell, for the same
+# reason as gpu_clock_stop.
+GPU_LOAD=""
+gpu_detail_stop() {
+    local key rest lim="" efirst="" last="" load
+    GPU_LOAD=""
+    if [ -n "$GPU_DETAIL_PID" ]; then
+        { kill "$GPU_DETAIL_PID"; wait "$GPU_DETAIL_PID"; } 2>/dev/null
+    fi
+    if [ -n "$GPU_DETAIL_FILE" ]; then
+        while read -r key rest; do
+            case "$key" in
+                lim) lim=$rest ;;
+                efirst) efirst=$rest ;;
+                last) last=$rest ;;
+            esac
+        done 2>/dev/null < "$GPU_DETAIL_FILE"
+        rm -f "$GPU_DETAIL_FILE"
+    fi
+    GPU_DETAIL_PID=""; GPU_DETAIL_FILE=""
+
+    # The busiest engine class from efirst to last. xe: cycles against the
+    # GPU's total cycles; i915 (total "-"): ns against uptime in 1/100 s.
+    load=$(awk -v a="$efirst" -v b="$last" 'BEGIN {
+        na = split(a, x, " "); nb = split(b, y, " ")
+        if (na < 2 || nb < 2) exit
+        dt = y[1] - x[1]
+        for (i = 2; i <= na; i++) { split(x[i], f, ":"); b0[f[1]] = f[2]; t0[f[1]] = f[3] }
+        best = -1
+        for (i = 2; i <= nb; i++) {
+            split(y[i], f, ":"); c = f[1]
+            if (!(c in b0)) continue
+            if (f[3] == "-") {
+                if (dt <= 0) continue
+                p = (f[2] - b0[c]) / (dt * 1e7) * 100
+            } else {
+                if (f[3] - t0[c] <= 0) continue
+                p = (f[2] - b0[c]) / (f[3] - t0[c]) * 100
+            }
+            if (p > best) best = p
+        }
+        if (best >= 0) printf "load %d%%", best + 0.5
+    }')
+
+    [ -n "$load" ] && GPU_LOAD="$GPU_LOAD · $load"
+    [ -n "$lim" ] && [ "$lim" != "-" ] && GPU_LOAD="$GPU_LOAD · limit $lim"
+    return 0
 }
 
 # ok, bad or nothing for one GuC/HuC debugfs file. ok: "status: RUNNING"
@@ -1123,6 +1371,7 @@ run_gpu_benchmark() {
         speed=""; used_encoder=""; note=""; errors=""
         node=$(render_node_for_slot "$slot")
         gpu_clock_start "$slot" "$vendor"
+        gpu_detail_start "$slot" "$vendor"
 
         if [ "$vendor" = "NVIDIA" ]; then
             if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -1131,7 +1380,7 @@ run_gpu_benchmark() {
                 if [ "$has_nvenc" = "yes" ]; then
                     printf "Running GPU Benchmark with h264_nvenc...\n"
                     if ffmpeg_run "$FFMPEG_BIN" -hwaccel cuda -hwaccel_output_format cuda \
-                        -c:v h264_cuvid -i "$bench_file" -c:v h264_nvenc -preset p4 -f null -; then
+                        -c:v h264_cuvid -i "$bench_file" -c:v h264_nvenc -preset p4 -an -sn -dn -f null -; then
                         speed="$FFMPEG_SPEED"; used_encoder="h264_nvenc"
                     else
                         add_ffmpeg_error "h264_nvenc"
@@ -1176,16 +1425,22 @@ run_gpu_benchmark() {
             # node belonging to this specific card.
             [ -z "$node" ] && [ ${#gpus[@]} -eq 1 ] && node=$(any_render_node)
 
+            # QSV (like NVENC above) leaves the clip's audio out (-an -sn
+            # -dn): decoding the AAC track and writing it as PCM to the null
+            # muxer cost a third of a core and more at these speeds without
+            # setting the pace, so the speed stays comparable with earlier
+            # results (xe, i915, NVENC: within 2%). VAAPI keeps it: there the
+            # speed rose by up to 4.5% without it.
             if [ "$vendor" = "Intel" ] && [ "$has_qsv" = "yes" ]; then
                 printf "Running GPU Benchmark with h264_qsv...\n"
                 if [ -n "$node" ]; then
                     ffmpeg_run "$FFMPEG_BIN" -init_hw_device "qsv=hw,child_device=$node" \
                         -hwaccel qsv -hwaccel_output_format qsv -c:v h264_qsv -i "$bench_file" \
-                        -c:v h264_qsv -preset medium -global_quality 25 -f null -
+                        -c:v h264_qsv -preset medium -global_quality 25 -an -sn -dn -f null -
                 else
                     ffmpeg_run "$FFMPEG_BIN" -init_hw_device qsv=hw \
                         -hwaccel qsv -hwaccel_output_format qsv -c:v h264_qsv -i "$bench_file" \
-                        -c:v h264_qsv -preset medium -global_quality 25 -f null -
+                        -c:v h264_qsv -preset medium -global_quality 25 -an -sn -dn -f null -
                 fi
                 if [ -n "$FFMPEG_SPEED" ]; then
                     speed="$FFMPEG_SPEED"; used_encoder="h264_qsv"
@@ -1233,6 +1488,7 @@ run_gpu_benchmark() {
 
         gpu_clock_stop
         clock="$GPU_CLOCK"
+        gpu_detail_stop
 
         if [ -n "$speed" ]; then
             add_row "GPU Benchmark Results" "$label" "${speed} (${used_encoder})"
@@ -1240,7 +1496,9 @@ run_gpu_benchmark() {
             # numbered like the diagnostics row when there are several GPUs.
             marks=""
             [ "$vendor" = "Intel" ] && marks=$(gpu_uc_marks "$slot")
-            state="${clock}${clock:+${marks:+ }}${marks}"
+            # Intel: load and limit (see gpu_detail_stop).
+            state="${clock}${clock:+${marks:+ }}${marks}${GPU_LOAD}"
+            state="${state# · }"
             if [ -n "$state" ]; then
                 state_key="GPU state"
                 [ ${#gpus[@]} -gt 1 ] && state_key="GPU state ${index}"
