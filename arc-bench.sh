@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.16"
+VERSION="1.9.17"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -1269,9 +1269,13 @@ run_gpu_benchmark() {
 # Run "openssl speed" for one hash algorithm and return the throughput of the
 # largest block size in kB/s. Only algorithms without a hardware path are used,
 # otherwise results are not comparable across CPUs.
+#
+# $3, a block size, runs that size only (-bytes, OpenSSL 1.1.1 and later):
+# the per-core-type runs take the largest size, the one scored, in a sixth of
+# the time.
 hash_throughput() {
-    local algo=$1 seconds=${2:-1} line
-    line=$(openssl speed -seconds "$seconds" "$algo" 2>/dev/null | grep -E "^(${algo}|[[:alnum:]_-]+)[[:space:]]+[0-9.]+k" | tail -1)
+    local algo=$1 seconds=${2:-1} bytes=$3 line
+    line=$(openssl speed -seconds "$seconds" ${bytes:+-bytes "$bytes"} "$algo" 2>/dev/null | grep -E "^(${algo}|[[:alnum:]_-]+)[[:space:]]+[0-9.]+k" | tail -1)
     [ -z "$line" ] && return 1
     # Last column is the throughput for the biggest block size (in kB/s).
     printf "%s" "$line" | awk '{ v=$NF; sub(/k$/, "", v); if (v+0 > 0) printf "%d", v+0 }'
@@ -1298,11 +1302,12 @@ cpu_score_from_raw() {
         }'
 }
 
-# Averaged sha512+md5 throughput (kB/s) of a single worker, scored.
+# Averaged sha512+md5 throughput (kB/s) of a single worker, scored. $1: a
+# block size for hash_throughput.
 hash_score_single() {
     local sha md5
-    sha=$(hash_throughput sha512 "$HASH_SECONDS") || return 1
-    md5=$(hash_throughput md5 "$HASH_SECONDS") || return 1
+    sha=$(hash_throughput sha512 "$HASH_SECONDS" "$1") || return 1
+    md5=$(hash_throughput md5 "$HASH_SECONDS" "$1") || return 1
     { [ -z "$sha" ] || [ -z "$md5" ]; } && return 1
     cpu_score_from_raw $(( (sha + md5) / 2 )) 1
 }
@@ -1341,6 +1346,270 @@ cpu_loop_pass() {
     done
     end=$(date +%s%N 2>/dev/null || echo $(($(date +%s) * 1000000000)))
     echo $(( (end - start) / 1000000 ))
+}
+
+# ------------------------------------------------------- CPU core types (1.9.17)
+#
+# On a hybrid CPU (Intel P/E/LP E-cores, AMD Zen 5 + Zen 5c) one thread runs
+# at very different speeds depending on the core, and an unpinned single-core
+# test runs wherever the scheduler puts it; DSM's 5.10 kernel often picks an
+# E-core. So "Single Core" runs pinned to the fastest core, on every CPU, and
+# keeps meaning what the score database compares. A hybrid CPU adds one row per
+# other core type, e.g. "Single Core E-core" and "Single Core LP E-core". The
+# database and Arc Control read "Single Core:" exactly, so these never count
+# as the main value. Without a way to pin, the test runs unpinned as before;
+# on a hybrid CPU a "Note" row says so.
+#
+# Core types, from the first source that answers:
+#   1. /sys/devices/cpu_core/cpus and cpu_atom/cpus (kernel 5.13+);
+#   2. CPUID through /dev/cpu/N/cpuid: Intel leaf 0x1A (0x40 Core, 0x20 Atom)
+#      when leaf 7 says hybrid, AMD leaf 0x80000026 (EBX 31:28, 0 performance,
+#      1 efficiency) when its EAX bit 30 says so. A CPU that says it is not
+#      hybrid has one type, whatever its clocks say;
+#   3. cpuinfo_max_freq per CPU (else ACPI CPPC highest_perf), a new type
+#      where the next value is more than 10% lower: favoured cores (Turbo Boost
+#      Max 3.0, AMD preferred cores) are a few percent apart, core types more.
+# Intel Atom cores without an L3 while others have one (the SoC tile of Meteor
+# and Arrow Lake H, Lunar Lake), or more than 10% slower than the fastest Atom
+# core, are LP E-cores. Each type is pinned to its fastest CPU (max clock,
+# then CPPC), CPU 0 last among equals.
+
+# A kernel CPU list ("0-3,8") as one number per line.
+cpulist_expand() {
+    printf '%s\n' "$1" | tr ',' '\n' | awk -F- '
+        NF == 1 && $1 ~ /^[0-9]+$/ { print $1 }
+        NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { for (i = $1; i <= $2; i++) print i }'
+}
+
+# Online CPUs this process may run on, one per line.
+cpus_usable() {
+    local online allowed
+    online=$(tr -d ' \n' < /sys/devices/system/cpu/online 2>/dev/null)
+    allowed=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status 2>/dev/null)
+    [ -n "$online" ] || online="$allowed"
+    [ -n "$allowed" ] || allowed="$online"
+    awk 'NR == FNR { a[$1] = 1; next } ($1 in a)' \
+        <(cpulist_expand "$allowed") <(cpulist_expand "$online") 2>/dev/null
+}
+
+# One CPUID leaf (subleaf 0) on one CPU as decimal "eax ebx ecx edx". The
+# device takes the leaf as file offset; dd seeks only in whole blocks, so a
+# first dd moves the shared offset byte-wise and a second one reads 16 bytes.
+cpuid_regs() {
+    local out
+    [ -r "/dev/cpu/$1/cpuid" ] || return 1
+    out=$({ dd bs=1 skip=$(($2)) count=0 2>/dev/null; dd bs=16 count=1 2>/dev/null; } \
+        < "/dev/cpu/$1/cpuid" | od -An -tu4 2>/dev/null | xargs)
+    case "$out" in
+        ''|*[!0-9\ ]*) return 1 ;;
+    esac
+    set -- $out
+    [ $# -eq 4 ] || return 1
+    printf '%s' "$out"
+}
+
+# Fills CT_LABEL, CT_CPUS (as ranges) and CT_PIN (one CPU of that type), fastest
+# type first, and CT_FROM with the source. One entry: not a hybrid CPU.
+CT_LABEL=(); CT_CPUS=(); CT_PIN=(); CT_FROM=""
+cpu_core_types() {
+    local cpus c d t r f p l3 vendor first types="" table="" core atom line
+    CT_LABEL=(); CT_CPUS=(); CT_PIN=(); CT_FROM=""
+    cpus=$(cpus_usable)
+    [ -n "$cpus" ] || return 0
+    vendor=$(sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)
+    case "$vendor" in
+        *Intel*) vendor=Intel ;;
+        *AMD*)   vendor=AMD ;;
+    esac
+    first=$(printf '%s\n' "$cpus" | head -n 1)
+
+    if [ -r /sys/devices/cpu_core/cpus ] && [ -r /sys/devices/cpu_atom/cpus ]; then
+        core=" $(cpulist_expand "$(cat /sys/devices/cpu_core/cpus)" | xargs) "
+        atom=" $(cpulist_expand "$(cat /sys/devices/cpu_atom/cpus)" | xargs) "
+        for c in $cpus; do
+            case "$core" in *" $c "*) t=P ;; *) case "$atom" in *" $c "*) t=A ;; *) t="?" ;; esac ;; esac
+            types="${types}${c} ${t}
+"
+        done
+        CT_FROM="cpu_core/cpu_atom"
+    elif r=$(cpuid_regs "$first" 0); then
+        CT_FROM="CPUID"
+        set -- $r
+        if [ "$vendor" = Intel ] && [ "$1" -ge 26 ] && r=$(cpuid_regs "$first" 7) &&
+           set -- $r && [ $(( ($4 >> 15) & 1 )) -eq 1 ]; then
+            for c in $cpus; do
+                t="?"
+                if r=$(cpuid_regs "$c" 0x1a); then
+                    set -- $r
+                    case $(( ($1 >> 24) & 0xff )) in
+                        64) t=P ;;
+                        32) t=A ;;
+                    esac
+                fi
+                types="${types}${c} ${t}
+"
+            done
+        elif [ "$vendor" = AMD ] && r=$(cpuid_regs "$first" 0x80000000) && set -- $r &&
+             [ "$1" -ge $((0x80000026)) ] && r=$(cpuid_regs "$first" 0x80000026) &&
+             set -- $r && [ $(( ($1 >> 30) & 1 )) -eq 1 ]; then
+            for c in $cpus; do
+                t="?"
+                if r=$(cpuid_regs "$c" 0x80000026); then
+                    set -- $r
+                    case $(( ($2 >> 28) & 0xf )) in
+                        0) t=P ;;
+                        1) t=C ;;
+                    esac
+                fi
+                types="${types}${c} ${t}
+"
+            done
+        else
+            # Not hybrid, by its own word.
+            for c in $cpus; do types="${types}${c} P
+"; done
+        fi
+    else
+        CT_FROM="max clock"
+        for c in $cpus; do types="${types}${c} ?
+"; done
+    fi
+
+    while read -r c t; do
+        [ -n "$c" ] || continue
+        d="/sys/devices/system/cpu/cpu$c"
+        f=$(cat "$d/cpufreq/cpuinfo_max_freq" 2>/dev/null)
+        p=$(cat "$d/acpi_cppc/highest_perf" 2>/dev/null)
+        l3=-
+        if [ -d "$d/cache" ]; then
+            l3=0
+            grep -qx 3 "$d"/cache/index*/level 2>/dev/null && l3=1
+        fi
+        table="${table}${c} ${t} ${f:-0} ${p:-0} ${l3}
+"
+    done <<< "$types"
+
+    while IFS='|' read -r line c d; do
+        [ -n "$line" ] || continue
+        CT_LABEL+=("$line"); CT_CPUS+=("$c"); CT_PIN+=("$d")
+    done < <(printf '%s' "$table" | awk -v vendor="$vendor" '
+        function num(x) { return (x ~ /^[0-9]+$/) ? x + 0 : 0 }
+        # Speed clusters of the CPUs whose type is "want": clu[i] = 1 for the
+        # fastest, +1 at every step down of more than 10%.
+        function cluster(want,    i, j, k, v, nv, vals, tmp, rank) {
+            nv = 0
+            for (i = 1; i <= n; i++) {
+                if (ty[i] != want) continue
+                for (j = 1; j <= nv; j++) if (vals[j] == m[i]) break
+                if (j > nv) vals[++nv] = m[i]
+            }
+            for (i = 2; i <= nv; i++) {
+                v = vals[i]
+                for (j = i - 1; j >= 1 && vals[j] < v; j--) vals[j + 1] = vals[j]
+                vals[j + 1] = v
+            }
+            k = 1
+            for (j = 1; j <= nv; j++) {
+                if (j > 1 && vals[j] < vals[j - 1] * 0.9) k++
+                rank[vals[j]] = k
+            }
+            for (i = 1; i <= n; i++) if (ty[i] == want) clu[i] = rank[m[i]]
+        }
+        function ranges(s,    a, k, i, j, v, out, lo, sep, item) {
+            k = split(s, a, " ")
+            for (i = 2; i <= k; i++) {
+                v = a[i] + 0
+                for (j = i - 1; j >= 1 && a[j] + 0 > v; j--) a[j + 1] = a[j]
+                a[j + 1] = v
+            }
+            out = ""
+            for (i = 1; i <= k; i = j + 1) {
+                lo = a[i]; j = i
+                while (j < k && a[j + 1] == a[j] + 1) j++
+                # No "out (": busybox awk reads a name before "(" as a call.
+                sep = (out == "") ? "" : ","
+                item = (j > i) ? lo "-" a[j] : lo
+                out = out sep item
+            }
+            return out
+        }
+        NF >= 5 {
+            n++; cpu[n] = $1 + 0; ty[n] = $2; f[n] = num($3); p[n] = num($4); l3[n] = $5
+            if ($5 == "1") anyl3 = 1
+        }
+        END {
+            if (n == 0) exit
+            allf = allp = 1; fd = pd = 0
+            for (i = 1; i <= n; i++) {
+                if (f[i] <= 0) allf = 0
+                if (p[i] <= 0) allp = 0
+                if (f[i] != f[1]) fd = 1
+                if (p[i] != p[1]) pd = 1
+            }
+            for (i = 1; i <= n; i++) {
+                if (allf && fd) m[i] = f[i]
+                else if (allp && pd) m[i] = p[i]
+                else m[i] = 0
+                key[i] = f[i] * 1000 + p[i]
+            }
+            unknown = 0
+            for (i = 1; i <= n; i++) if (ty[i] == "?") unknown = 1
+            if (unknown) {
+                for (i = 1; i <= n; i++) ty[i] = "?"
+                cluster("?")
+                for (i = 1; i <= n; i++) {
+                    if (clu[i] == 1) ty[i] = "P"
+                    else if (vendor == "Intel") ty[i] = "A"
+                    else if (vendor == "AMD") ty[i] = "C"
+                    else ty[i] = "G" ((clu[i] > 9) ? 9 : clu[i])
+                }
+            }
+            # Intel Atom cores: E, or LP E without an L3 or clearly slower.
+            p3 = 0
+            for (i = 1; i <= n; i++) if (ty[i] == "P" && l3[i] == "1") p3 = 1
+            for (i = 1; i <= n; i++) if (ty[i] == "A" && p3 && l3[i] == "0") ty[i] = "L"
+            cluster("A")
+            for (i = 1; i <= n; i++) if (ty[i] == "A") ty[i] = (clu[i] == 1) ? "E" : "L"
+
+            split("P E L C G2 G3 G4 G5 G6 G7 G8 G9", order, " ")
+            name["P"] = "P-core"; name["E"] = "E-core"; name["L"] = "LP E-core"; name["C"] = "c-core"
+            for (k = 2; k <= 9; k++) name["G" k] = "core type " k
+            for (o = 1; o <= 12; o++) {
+                t = order[o]; list = ""; best = 0
+                for (i = 1; i <= n; i++) {
+                    if (ty[i] != t) continue
+                    list = list " " cpu[i]
+                    if (!best || key[i] > key[best] ||
+                        (key[i] == key[best] && cpu[best] == 0 && cpu[i] != 0)) best = i
+                }
+                if (best) printf "%s|%s|%d\n", name[t], ranges(substr(list, 2)), cpu[best]
+            }
+        }')
+}
+
+# Pin the calling (sub)shell, and so all it starts, to one CPU: taskset,
+# else busybox's taskset, else python3 (DSM 7 has python3; taskset is not
+# guaranteed anywhere). Checked in /proc afterwards: pinned or not.
+cpu_pinned() {
+    [ "$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null)" = "$2" ]
+}
+pin_to_cpu() {
+    local cpu="$1" pid="$BASHPID"
+    case "$cpu" in ''|*[!0-9]*) return 1 ;; esac
+    if command -v taskset >/dev/null 2>&1; then
+        taskset -p -c "$cpu" "$pid" >/dev/null 2>&1
+        cpu_pinned "$pid" "$cpu" && return 0
+    fi
+    if [ "$cpu" -lt 63 ] && command -v busybox >/dev/null 2>&1; then
+        busybox taskset -p "$(printf '%x' $((1 << cpu)))" "$pid" >/dev/null 2>&1
+        cpu_pinned "$pid" "$cpu" && return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os, sys; os.sched_setaffinity(int(sys.argv[1]), [int(sys.argv[2])])' \
+            "$pid" "$cpu" >/dev/null 2>&1
+        cpu_pinned "$pid" "$cpu" && return 0
+    fi
+    return 1
 }
 
 # ------------------------------------------------------------------ CPU clock
@@ -1474,10 +1743,46 @@ run_cpu_benchmark() {
     local have_openssl="no" hash_single hash_multi
     command -v openssl >/dev/null 2>&1 && have_openssl="yes"
 
+    # Core types and pinning (see above). Non-hybrid: one type, the same
+    # messages as before, only pinned.
+    local pin="" pinned="no" hybrid="no" i summary="" note="" type_rows=() score
+    cpu_core_types
+    pin="${CT_PIN[0]}"
+    [ -n "$pin" ] && ( pin_to_cpu "$pin" ) && pinned="yes"
+    if [ ${#CT_LABEL[@]} -gt 1 ]; then
+        hybrid="yes"
+        for i in "${!CT_LABEL[@]}"; do
+            summary="${summary:+$summary, }${CT_LABEL[$i]} ${CT_CPUS[$i]}"
+        done
+        printf "Hybrid CPU (%s): %s\n" "$CT_FROM" "$summary"
+        if [ "$pinned" != "yes" ]; then
+            printf "Single-core test unpinned: no taskset or python3 to pin it.\n"
+            note="Single Core unpinned (no taskset or python3)"
+        fi
+    fi
+
     if [ "$have_openssl" = "yes" ]; then
-        printf "Running single-core test...\n"
-        hash_single=$(hash_score_single)
+        if [ "$hybrid" = "yes" ] && [ "$pinned" = "yes" ]; then
+            printf "Running single-core test (%s, CPU %s)...\n" "${CT_LABEL[0]}" "$pin"
+        else
+            printf "Running single-core test...\n"
+        fi
+        if [ "$pinned" = "yes" ]; then
+            hash_single=$(pin_to_cpu "$pin"; hash_score_single)
+        else
+            hash_single=$(hash_score_single)
+        fi
         if [ -n "$hash_single" ] && [ "$hash_single" -gt 0 ]; then
+            # One run on each other core type, pinned like the first.
+            if [ "$hybrid" = "yes" ] && [ "$pinned" = "yes" ]; then
+                for ((i = 1; i < ${#CT_LABEL[@]}; i++)); do
+                    printf "Running single-core test (%s, CPU %s)...\n" "${CT_LABEL[$i]}" "${CT_PIN[$i]}"
+                    score=$(pin_to_cpu "${CT_PIN[$i]}" &&
+                        { hash_score_single 16384 || hash_score_single; })
+                    [ -n "$score" ] && [ "$score" -gt 0 ] 2>/dev/null &&
+                        type_rows+=("Single Core ${CT_LABEL[$i]}|$score")
+                done
+            fi
             printf "Running multi-core test (%s threads)...\n" "$THREADS"
             hash_multi=$(hash_score_multi)
         fi
@@ -1488,7 +1793,11 @@ run_cpu_benchmark() {
             # Guard against scheduler noise inverting the two.
             [ "$CPU_SCORE_MULTI" -lt "$CPU_SCORE_SINGLE" ] && CPU_SCORE_MULTI=$CPU_SCORE_SINGLE
             add_row "CPU Benchmark Results" "Single Core" "$CPU_SCORE_SINGLE"
+            for i in "${type_rows[@]}"; do
+                add_row "CPU Benchmark Results" "${i%|*}" "${i##*|}"
+            done
             add_row "CPU Benchmark Results" "Multi Core" "$CPU_SCORE_MULTI"
+            [ -n "$note" ] && add_row "CPU Benchmark Results" "Note" "$note"
             cpu_clock_row
             return 0
         fi
@@ -1497,7 +1806,11 @@ run_cpu_benchmark() {
     printf "Falling back to the arithmetic test (results are approximate).\n"
     printf "Running single-core test...\n"
     local a b single multi start end pids core
-    a=$(cpu_loop_pass); b=$(cpu_loop_pass)
+    if [ "$pinned" = "yes" ]; then
+        a=$(pin_to_cpu "$pin"; cpu_loop_pass); b=$(pin_to_cpu "$pin"; cpu_loop_pass)
+    else
+        a=$(cpu_loop_pass); b=$(cpu_loop_pass)
+    fi
     single=$a; [ "$b" -lt "$a" ] && single=$b
 
     printf "Running multi-core test (%s threads)...\n" "$THREADS"
@@ -1521,6 +1834,7 @@ run_cpu_benchmark() {
         add_row "CPU Benchmark Results" "Single Core" "$CPU_SCORE_SINGLE"
         add_row "CPU Benchmark Results" "Multi Core" "$CPU_SCORE_MULTI"
         add_row "CPU Benchmark Results" "Note" "Approximate (openssl unavailable)"
+        [ -n "$note" ] && add_row "CPU Benchmark Results" "Note" "$note"
     else
         add_row "CPU Benchmark Results" "Error" "Benchmark timing failed"
     fi
