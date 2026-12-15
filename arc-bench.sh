@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.18"
+VERSION="1.9.19"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -1404,7 +1404,7 @@ run_gpu_benchmark() {
                     printf "Running GPU Benchmark with NVDEC + libx264...\n"
                     if ffmpeg_run "$FFMPEG_BIN" -hwaccel cuda \
                         -c:v h264_cuvid -i "$bench_file" \
-                        -c:v libx264 -preset veryfast -f null -; then
+                        -c:v libx264 -preset veryfast -an -sn -dn -f null -; then
                         speed="$FFMPEG_SPEED"
                         if [ "$has_nvenc" = "yes" ]; then
                             used_encoder="nvdec decode + libx264, fallback from h264_nvenc"
@@ -1453,7 +1453,7 @@ run_gpu_benchmark() {
                 printf "Running GPU Benchmark with h264_vaapi on %s...\n" "$node"
                 if ffmpeg_run "$FFMPEG_BIN" -init_hw_device "vaapi=va:$node" \
                     -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device va \
-                    -i "$bench_file" -c:v h264_vaapi -global_quality 25 -f null -; then
+                    -i "$bench_file" -c:v h264_vaapi -global_quality 25 -an -sn -dn -f null -; then
                     speed="$FFMPEG_SPEED"
                     if [ "$vendor" = "Intel" ] && [ "$has_qsv" = "yes" ]; then
                         used_encoder="h264_vaapi, fallback from h264_qsv"
