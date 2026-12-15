@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.19"
+VERSION="1.9.20"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -976,7 +976,7 @@ gpu_clock_stop() {
 # On an Intel GPU the "GPU state" row also carries, read while the transcode
 # ran:
 #
-#   GPU state:           1.30 GHz ✓ ✓ · load 60% · limit pl1
+#   GPU state:           1.30 GHz ✓ ✓ · load 60%
 #
 # - "load <n>%": the busy share of the busiest engine class over the ffmpeg
 #   process, from its DRM fdinfo (xe drm-cycles against drm-total-cycles,
@@ -985,9 +985,8 @@ gpu_clock_stop() {
 #   there, the render engine (rcs) on older ones; the class is not named. A
 #   slow result with a load near 100% is the engine's limit; a low load is
 #   time lost outside the GPU (CPU, waits).
-# - "limit pl1+thermal": only when the hardware named a throttle reason while
-#   the GT whose clock is shown ran (xe freq0/throttle, i915
-#   throttle_reason_*).
+# A throttle reason is not shown (owner, 2026-12-15): PL4 and similar are
+# named on healthy systems all the time and read like a fault.
 #
 # Each part is left out when it can not be read. The row still starts with
 # the clock as "<n> GHz", the form the score database stores.
@@ -1167,8 +1166,8 @@ gpu_detail_start() {
     GPU_DETAIL_PID=$!
 }
 
-# Stop the sampler and set GPU_LOAD to the " · load ..% · limit .." parts,
-# each only when read, or to nothing. Called in the main shell, for the same
+# Stop the sampler and set GPU_LOAD to the " · load ..%" part when read,
+# or to nothing. Called in the main shell, for the same
 # reason as gpu_clock_stop.
 GPU_LOAD=""
 gpu_detail_stop() {
@@ -1213,7 +1212,6 @@ gpu_detail_stop() {
     }')
 
     [ -n "$load" ] && GPU_LOAD="$GPU_LOAD · $load"
-    [ -n "$lim" ] && [ "$lim" != "-" ] && GPU_LOAD="$GPU_LOAD · limit $lim"
     return 0
 }
 
@@ -1496,7 +1494,7 @@ run_gpu_benchmark() {
             # numbered like the diagnostics row when there are several GPUs.
             marks=""
             [ "$vendor" = "Intel" ] && marks=$(gpu_uc_marks "$slot")
-            # Intel: load and limit (see gpu_detail_stop).
+            # Intel: load (see gpu_detail_stop).
             state="${clock}${clock:+${marks:+ }}${marks}${GPU_LOAD}"
             state="${state# · }"
             if [ -n "$state" ]; then
