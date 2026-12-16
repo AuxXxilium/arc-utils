@@ -741,17 +741,6 @@ ffmpeg_error_line() {
     printf '%s' "$line"
 }
 
-# Record a failed attempt as "<encoder>: <reason>" in the caller's errors.
-add_ffmpeg_error() {
-    local reason="$FFMPEG_ERR"
-    # The encoder often names itself already: "h264_qsv: Error initializing".
-    case "$reason" in
-        "$1: "*) ;;
-        *) reason="$1: $reason" ;;
-    esac
-    errors="${errors:+$errors; }$reason"
-}
-
 # A selected GPU test that produced no result still gets a row saying why.
 #
 # 1.9.11 printed these reasons to the console only, so a run started from Arc
@@ -762,85 +751,6 @@ add_ffmpeg_error() {
 gpu_no_result() {
     printf "GPU %s: %s\n" "$1" "$2"
     add_row "GPU Benchmark Results" "$1" "$2"
-}
-
-# One line of facts about a GPU that gave no result, for the report:
-#
-#   drv=<bound kernel driver|none> guc=<status> bootrom=0x.. \
-#   intel_iommu=<value on the kernel command line|none> iommu_group=<n|none>
-#
-# "not possible (<reason>)" says which step failed, not why, and a public
-# report is usually all there is. These tell the usual causes apart: no driver
-# bound, a GuC that did not load (Intel media does not start without it on
-# newer chips; the BootROM code says where it stopped), and a GPU passed into
-# a VM or behind an IOMMU. guc and bootrom are Intel only (i915 or xe, from
-# debugfs, mounted read-only for the read if it is not; n/a when it can not
-# be read). No paths, ids or serials. The 1.9.9 multi-line diagnostics, with
-# kernel log excerpts, stay gone.
-gpu_diag() {
-    local slot="$1" vendor="$2" dev drv grp iommu guc="" boot="" dbg info mounted=""
-    case "$slot" in
-        *:*:*) ;;
-        *) slot="0000:${slot}" ;;
-    esac
-    dev="/sys/bus/pci/devices/$slot"
-
-    drv=none
-    [ -e "$dev/driver" ] && drv=$(basename "$(readlink -f "$dev/driver")" 2>/dev/null)
-    grp=none
-    [ -e "$dev/iommu_group" ] && grp=$(basename "$(readlink -f "$dev/iommu_group")" 2>/dev/null)
-    iommu=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null | sed -n 's/^intel_iommu=//p' | tail -n 1)
-
-    if [ "$vendor" = "Intel" ]; then
-        guc=n/a; boot=n/a
-        case "$drv" in
-            i915|xe)
-                if ! grep -q ' /sys/kernel/debug debugfs ' /proc/mounts 2>/dev/null; then
-                    mount -t debugfs -o ro debugfs /sys/kernel/debug 2>/dev/null && mounted=yes
-                fi
-                for dbg in /sys/kernel/debug/dri/*; do
-                    [ -r "$dbg/name" ] || continue
-                    case "$(cat "$dbg/name" 2>/dev/null)" in
-                        *"$slot"*) ;;
-                        *) continue ;;
-                    esac
-                    info=$(cat "$dbg/gt0/uc/guc_info" 2>/dev/null)
-                    [ -z "$info" ] && info=$(cat "$dbg/i915_guc_load_status" 2>/dev/null)
-                    [ -n "$info" ] || continue
-                    # "status: RUNNING" (i915 5.x+, xe), "load: SUCCESS" (older
-                    # i915), or a line saying it is off or unsupported.
-                    guc=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*status:[[:space:]]*//p' | head -n 1)
-                    [ -z "$guc" ] && guc=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*load:[[:space:]]*//p' | head -n 1)
-                    # Not loaded by design is said as such, not as a failure:
-                    # "disabled" (driver default or parameter, older i915's
-                    # "load: NONE"), "unsupported" (no GuC on this GPU).
-                    case "$guc" in
-                        N/A*) guc=unsupported ;;
-                        DISABLED*|NONE*) guc=disabled ;;
-                    esac
-                    if [ -z "$guc" ]; then
-                        case "$info" in
-                            *"not supported"*) guc=unsupported ;;
-                            *disabled*) guc=disabled ;;
-                        esac
-                    fi
-                    boot=$(printf '%s\n' "$info" | sed -n 's/.*Bootrom status = *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)
-                    break
-                done
-                [ -n "$mounted" ] && umount /sys/kernel/debug 2>/dev/null
-                ;;
-        esac
-        guc=$(printf '%s' "${guc:-n/a}" | tr 'A-Z ' 'a-z_' | tr -cd 'a-z0-9_/-' | cut -c1-20)
-        boot=$(printf '%s' "${boot:-n/a}" | tr -cd 'a-zA-Z0-9/' | cut -c1-12)
-    fi
-
-    drv=$(printf '%s' "${drv:-none}" | tr -cd 'a-zA-Z0-9_-' | cut -c1-20)
-    iommu=$(printf '%s' "${iommu:-none}" | tr -cd 'a-zA-Z0-9_,-' | cut -c1-20)
-    grp=$(printf '%s' "${grp:-none}" | tr -cd 'a-z0-9' | cut -c1-6)
-
-    printf 'drv=%s' "$drv"
-    [ -n "$guc" ] && printf ' guc=%s bootrom=%s' "$guc" "$boot"
-    printf ' intel_iommu=%s iommu_group=%s' "${iommu:-none}" "${grp:-none}"
 }
 
 # ------------------------------------------------------- GPU clock and GuC/HuC
@@ -1347,7 +1257,7 @@ run_gpu_benchmark() {
     # Number identically named cards (#1, #2, ...) so their rows stay distinct
     # without exposing PCI slots.
     local -A name_count=() name_seen=()
-    local entry slot vendor model label node speed encoder used_encoder note errors missing_pkg index=0
+    local entry slot vendor model label node speed used_encoder note missing_pkg index=0
     local clock marks state state_key
     for entry in "${gpus[@]}"; do
         IFS='|' read -r slot vendor model <<< "$entry"
@@ -1366,22 +1276,20 @@ run_gpu_benchmark() {
 
         printf "Testing GPU %d/%d: %s\n" "$index" "${#gpus[@]}" "$label"
 
-        speed=""; used_encoder=""; note=""; errors=""; missing_pkg=""
+        speed=""; used_encoder=""; note=""; missing_pkg=""
         node=$(render_node_for_slot "$slot")
         gpu_clock_start "$slot" "$vendor"
         gpu_detail_start "$slot" "$vendor"
 
         if [ "$vendor" = "NVIDIA" ]; then
             if ! command -v nvidia-smi >/dev/null 2>&1; then
-                note="nvidia-smi not available"
+                note="no driver"
             else
                 if [ "$has_nvenc" = "yes" ]; then
-                    printf "Running GPU Benchmark with h264_nvenc...\n"
+                    printf "Running GPU Benchmark...\n"
                     if ffmpeg_run "$FFMPEG_BIN" -hwaccel cuda -hwaccel_output_format cuda \
                         -c:v h264_cuvid -i "$bench_file" -c:v h264_nvenc -preset p4 -an -sn -dn -f null -; then
                         speed="$FFMPEG_SPEED"; used_encoder="h264_nvenc"
-                    else
-                        add_ffmpeg_error "h264_nvenc"
                     fi
                 fi
 
@@ -1395,42 +1303,35 @@ run_gpu_benchmark() {
                 # newer driver available, so reporting N/A hid a GPU that was
                 # in fact doing the heavier half of the work.
                 #
-                # Decode on the GPU, encode with libx264, and say so in the
-                # result - the number is not comparable to a full-hardware one
-                # and the label has to make that obvious.
+                # Decode on the GPU, encode with libx264.
                 if [ -z "$speed" ]; then
-                    printf "Running GPU Benchmark with NVDEC + libx264...\n"
+                    printf "Running GPU Benchmark...\n"
                     if ffmpeg_run "$FFMPEG_BIN" -hwaccel cuda \
                         -c:v h264_cuvid -i "$bench_file" \
                         -c:v libx264 -preset veryfast -an -sn -dn -f null -; then
-                        speed="$FFMPEG_SPEED"
-                        if [ "$has_nvenc" = "yes" ]; then
-                            used_encoder="nvdec decode + libx264, fallback from h264_nvenc"
-                        else
-                            used_encoder="nvdec decode + libx264"
-                        fi
-                    else
-                        add_ffmpeg_error "nvdec + libx264"
+                        speed="$FFMPEG_SPEED"; used_encoder="nvdec decode + libx264"
                     fi
-                fi
-
-                if [ -z "$speed" ] && [ "$has_nvenc" != "yes" ]; then
-                    note="NVENC not available in VCRT, and NVDEC did not run"
                 fi
             fi
         else
-            # Intel and AMD: QSV first (Intel only), then VAAPI on the render
-            # node belonging to this specific card.
+            # Intel and AMD: VAAPI first, on the render node belonging to this
+            # specific card; QSV (Intel only) when VAAPI gave no result. QSV
+            # runs on top of VAAPI and was slower on the same card (HD 630:
+            # 79x QSV, 94x VAAPI), and VAAPI is the one path both vendors share.
+            # Audio, subtitles and data stay out (-an -sn -dn), as with NVENC.
             [ -z "$node" ] && [ ${#gpus[@]} -eq 1 ] && node=$(any_render_node)
 
-            # QSV (like NVENC above) leaves the clip's audio out (-an -sn
-            # -dn): decoding the AAC track and writing it as PCM to the null
-            # muxer cost a third of a core and more at these speeds without
-            # setting the pace, so the speed stays comparable with earlier
-            # results (xe, i915, NVENC: within 2%). VAAPI keeps it: there the
-            # speed rose by up to 4.5% without it.
-            if [ "$vendor" = "Intel" ] && [ "$has_qsv" = "yes" ]; then
-                printf "Running GPU Benchmark with h264_qsv...\n"
+            if [ "$has_vaapi" = "yes" ] && [ -n "$node" ]; then
+                printf "Running GPU Benchmark...\n"
+                if ffmpeg_run "$FFMPEG_BIN" -init_hw_device "vaapi=va:$node" \
+                    -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device va \
+                    -i "$bench_file" -c:v h264_vaapi -global_quality 25 -an -sn -dn -f null -; then
+                    speed="$FFMPEG_SPEED"; used_encoder="h264_vaapi"
+                fi
+            fi
+
+            if [ -z "$speed" ] && [ "$vendor" = "Intel" ] && [ "$has_qsv" = "yes" ]; then
+                printf "Running GPU Benchmark...\n"
                 if [ -n "$node" ]; then
                     ffmpeg_run "$FFMPEG_BIN" -init_hw_device "qsv=hw,child_device=$node" \
                         -hwaccel qsv -hwaccel_output_format qsv -c:v h264_qsv -i "$bench_file" \
@@ -1442,24 +1343,6 @@ run_gpu_benchmark() {
                 fi
                 if [ -n "$FFMPEG_SPEED" ]; then
                     speed="$FFMPEG_SPEED"; used_encoder="h264_qsv"
-                else
-                    add_ffmpeg_error "h264_qsv"
-                fi
-            fi
-
-            if [ -z "$speed" ] && [ "$has_vaapi" = "yes" ] && [ -n "$node" ]; then
-                printf "Running GPU Benchmark with h264_vaapi on %s...\n" "$node"
-                if ffmpeg_run "$FFMPEG_BIN" -init_hw_device "vaapi=va:$node" \
-                    -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device va \
-                    -i "$bench_file" -c:v h264_vaapi -global_quality 25 -an -sn -dn -f null -; then
-                    speed="$FFMPEG_SPEED"
-                    if [ "$vendor" = "Intel" ] && [ "$has_qsv" = "yes" ]; then
-                        used_encoder="h264_vaapi, fallback from h264_qsv"
-                    else
-                        used_encoder="h264_vaapi"
-                    fi
-                else
-                    add_ffmpeg_error "h264_vaapi"
                 fi
             fi
 
@@ -1467,7 +1350,7 @@ run_gpu_benchmark() {
             # base package carries no Intel driver, and never an AMD one. A
             # failure without the vendor package is that, before anything
             # ffmpeg says about it, and the row says only that and what to
-            # do: ffmpeg's errors and the diagnostics row are left out.
+            # do.
             if [ -z "$speed" ] && [ -z "$note" ]; then
                 if [ "$vendor" = "Intel" ] && [ ! -d /var/packages/vcrt-intel/target ]; then
                     missing_pkg="Video Compute Runtime - Intel"
@@ -1476,13 +1359,6 @@ run_gpu_benchmark() {
                 fi
             fi
 
-            if [ -z "$speed" ] && [ -z "$note" ]; then
-                if [ "$has_qsv" != "yes" ] && [ "$has_vaapi" != "yes" ]; then
-                    note="no hardware encoder available in VCRT"
-                elif [ -z "$node" ]; then
-                    note="no VAAPI render device found for this GPU"
-                fi
-            fi
         fi
 
         gpu_clock_stop
@@ -1506,19 +1382,10 @@ run_gpu_benchmark() {
             fi
         elif [ -n "$missing_pkg" ]; then
             gpu_no_result "$label" "not possible (install ${missing_pkg} from Package Center)"
+        elif [ "$note" = "no driver" ]; then
+            gpu_no_result "$label" "not possible (no driver)"
         else
-            # What ffmpeg said goes after any note: "no VAAPI render device"
-            # with a QSV attempt that also failed should show both reasons.
-            [ -n "$errors" ] && note="${note:+$note; }$errors"
-            [ -z "$note" ] && note="benchmark failed"
-            gpu_no_result "$label" "not possible (${note})"
-            # One diagnostics row per GPU without a result; numbered when
-            # there are several GPUs so the rows stay distinct.
-            local diag_key="GPU diag" diag
-            [ ${#gpus[@]} -gt 1 ] && diag_key="GPU diag ${index}"
-            diag=$(gpu_diag "$slot" "$vendor")
-            printf "%s: %s\n" "$diag_key" "$diag"
-            add_row "GPU Benchmark Results" "$diag_key" "$diag"
+            gpu_no_result "$label" "not possible"
         fi
     done
 }
