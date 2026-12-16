@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.20"
+VERSION="1.9.21"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -1347,7 +1347,7 @@ run_gpu_benchmark() {
     # Number identically named cards (#1, #2, ...) so their rows stay distinct
     # without exposing PCI slots.
     local -A name_count=() name_seen=()
-    local entry slot vendor model label node speed encoder used_encoder note errors index=0
+    local entry slot vendor model label node speed encoder used_encoder note errors missing_pkg index=0
     local clock marks state state_key
     for entry in "${gpus[@]}"; do
         IFS='|' read -r slot vendor model <<< "$entry"
@@ -1366,7 +1366,7 @@ run_gpu_benchmark() {
 
         printf "Testing GPU %d/%d: %s\n" "$index" "${#gpus[@]}" "$label"
 
-        speed=""; used_encoder=""; note=""; errors=""
+        speed=""; used_encoder=""; note=""; errors=""; missing_pkg=""
         node=$(render_node_for_slot "$slot")
         gpu_clock_start "$slot" "$vendor"
         gpu_detail_start "$slot" "$vendor"
@@ -1466,12 +1466,13 @@ run_gpu_benchmark() {
             # The vendor drivers are separate packages: since vcrt 1.1.7 the
             # base package carries no Intel driver, and never an AMD one. A
             # failure without the vendor package is that, before anything
-            # ffmpeg says about it.
+            # ffmpeg says about it, and the row says only that and what to
+            # do: ffmpeg's errors and the diagnostics row are left out.
             if [ -z "$speed" ] && [ -z "$note" ]; then
                 if [ "$vendor" = "Intel" ] && [ ! -d /var/packages/vcrt-intel/target ]; then
-                    note="Video Compute Runtime - Intel is not installed"
+                    missing_pkg="Video Compute Runtime - Intel"
                 elif [ "$vendor" = "AMD" ] && [ ! -d /var/packages/vcrt-amd/target ]; then
-                    note="Video Compute Runtime - AMD is not installed"
+                    missing_pkg="Video Compute Runtime - AMD"
                 fi
             fi
 
@@ -1503,6 +1504,8 @@ run_gpu_benchmark() {
                 printf "%s: %s\n" "$state_key" "$state"
                 add_row "GPU Benchmark Results" "$state_key" "$state"
             fi
+        elif [ -n "$missing_pkg" ]; then
+            gpu_no_result "$label" "not possible (install ${missing_pkg} from Package Center)"
         else
             # What ffmpeg said goes after any note: "no VAAPI render device"
             # with a QSV attempt that also failed should show both reasons.
