@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.21"
+VERSION="1.9.22"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -1401,7 +1401,7 @@ run_gpu_benchmark() {
 # the time.
 hash_throughput() {
     local algo=$1 seconds=${2:-1} bytes=$3 line
-    line=$(openssl speed -seconds "$seconds" ${bytes:+-bytes "$bytes"} "$algo" 2>/dev/null | grep -E "^(${algo}|[[:alnum:]_-]+)[[:space:]]+[0-9.]+k" | tail -1)
+    line=$(openssl speed $HASH_ELAPSED -seconds "$seconds" ${bytes:+-bytes "$bytes"} "$algo" 2>/dev/null | grep -E "^(${algo}|[[:alnum:]_-]+)[[:space:]]+[0-9.]+k" | tail -1)
     [ -z "$line" ] && return 1
     # Last column is the throughput for the biggest block size (in kB/s).
     printf "%s" "$line" | awk '{ v=$NF; sub(/k$/, "", v); if (v+0 > 0) printf "%d", v+0 }'
@@ -1761,9 +1761,12 @@ pin_to_cpu() {
 #   - the readings changed at least once during the test, and
 #   - the peak is not exactly one of the driver's own table frequencies
 #     (scaling_available_frequencies, which only table drivers have).
-# Readings that never change, table values, no reading, 0 and anything above
-# 10 GHz (single readings above 10 GHz are skipped as glitches) print no row:
-# better no row than a constant that reads like a boost clock.
+# Readings that never change, table values, no reading and 0 print no row:
+# better no row than a constant that reads like a boost clock. Single readings
+# above the CPU's own top clock are skipped as glitches: the highest
+# cpuinfo_max_freq of any CPU plus 5%, else 10 GHz (cpu_clock_cap). A
+# skipped reading never becomes the peak, so the row can not show more than
+# the CPU can do.
 #
 # Sampled twice a second, one awk per sample, so the sampler costs the score
 # nothing measurable. It is its own row because the score database reads the
@@ -1775,8 +1778,9 @@ pin_to_cpu() {
 CPU_CLOCK_PID=""
 CPU_CLOCK_FILE=""
 cpu_clock_start() {
-    local parent=$$ mult=1 pause=1 f files=()
+    local parent=$$ mult=1 pause=1 f files=() cap=10000000
     CPU_CLOCK_PID=""; CPU_CLOCK_FILE=""
+    cap=$(cpu_clock_cap)
     for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do
         [ -r "$f" ] && files+=("$f")
     done
@@ -1799,10 +1803,10 @@ cpu_clock_start() {
         hi=0 lo=0
         while kill -0 "$parent" 2>/dev/null; do
             # "<highest> <lowest>" in kHz over all cores of this sample.
-            r=$(awk -v m="$mult" '
+            r=$(awk -v m="$mult" -v cap="$cap" '
                 m == 1 || /^cpu MHz/ {
                     v = int($NF * m + 0.5)
-                    if (v < 1 || v > 10000000) next
+                    if (v < 1 || v > cap) next
                     if (v > hi) hi = v
                     if (lo == 0 || v < lo) lo = v
                 }
@@ -1841,7 +1845,7 @@ cpu_clock_stop() {
     case "$hi$lo" in
         ''|*[!0-9]*) return 0 ;;
     esac
-    [ "$hi" -ge 1 ] && [ "$hi" -le 10000000 ] || return 0
+    [ "$hi" -ge 1 ] && [ "$hi" -le "$(cpu_clock_cap)" ] || return 0
     # Never changed: a static clock, not a measurement.
     [ "$hi" -ne "$lo" ] || return 0
     # The driver's own table value: what it asked for, not what it got.
@@ -1854,17 +1858,134 @@ cpu_clock_stop() {
     CPU_CLOCK=$(awk -v k="$hi" 'BEGIN { printf "%.2f GHz", k / 1000000 }')
 }
 
-# Stop the sampler and add the "CPU state" row when there is a clock.
+# Stop the sampler and add the "CPU state" row when there is a clock. No row
+# when the timing check found the kernel's clocks off: the clock readings
+# come from the same miscalibrated TSC rate (see "CPU timing check").
 cpu_clock_row() {
     cpu_clock_stop
+    [ -z "$CPU_TIMING_OFF" ] || CPU_CLOCK=""
     [ -n "$CPU_CLOCK" ] || return 0
     printf "CPU state: %s\n" "$CPU_CLOCK"
     add_row "CPU Benchmark Results" "CPU state" "$CPU_CLOCK"
 }
 
+# The highest cpuinfo_max_freq of any CPU plus 5% (kHz), the most a clock
+# reading may say; 10 GHz without cpufreq or when that says more.
+cpu_clock_cap() {
+    local f v max=0
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+        v=$(cat "$f" 2>/dev/null)
+        case "$v" in ''|*[!0-9]*) continue ;; esac
+        [ "$v" -gt "$max" ] && max=$v
+    done
+    max=$(( max + max / 20 ))
+    { [ "$max" -gt 0 ] && [ "$max" -le 10000000 ]; } || max=10000000
+    printf '%s' "$max"
+}
+
+# ----------------------------------------------------------- CPU timing check
+#
+# openssl speed counts the work done until a one-second alarm and divides it
+# by the CPU time the process used. The kernel counts CPU time with its
+# scheduler clock, which runs on the TSC at the rate the kernel calibrated at
+# boot. A kernel that got that rate wrong counts a second of work as a
+# fraction of a second and the score goes up by as much; the "cpu MHz"
+# readings, TSC rate times APERF/MPERF, go up with it. Seen on DSM's 4.4
+# kernels on Alder Lake-N: an N97 at Single 12329 / Multi 39911 and a CPU
+# state of 9.99 GHz (about 2500 / 7700 and 3.6 GHz on newer kernels), an
+# N100 at 2.4 times its usual scores.
+#
+# Two checks, each against a clock that does not depend on that rate:
+#   - CPU time against wall time for a busy loop of about a second
+#     (cpu_time_check), CPU time plus run-queue wait where schedstat has it,
+#     so a loaded system is not a fault. On a working system they agree
+#     within a few percent.
+#     Off by more than half: openssl times by the wall clock (-elapsed), which
+#     with one process per CPU on an idle system is the same measure, a Note
+#     row gives the ratio, and there is no CPU state row.
+#   - Wall time against the hardware clock (RTC) over the whole CPU test
+#     (cpu_wall_check). Off by more than 2 s + 10%: no scores, an Error row
+#     with both durations. No RTC: not checked.
+CPU_TIMING_OFF=""
+HASH_ELAPSED=""
+CPU_RTC0=""
+CPU_WALL0=""
+
+# The RTC in whole seconds, read from the hardware on every read.
+rtc_seconds() {
+    local v
+    v=$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null)
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s' "$v"
+}
+
+cpu_time_check() {
+    local TIMEFORMAT='%3R %3U %3S' LC_ALL=C n=300000 try out st t pct
+    CPU_TIMING_OFF=""; HASH_ELAPSED=""
+    for try in 1 2 3; do
+        # A busy loop in a subshell that reports its own schedstat (run time
+        # and run-queue wait in ns) at the end, timed by bash's `time`.
+        out=$( { time ( i=0; while [ "$i" -lt "$n" ]; do i=$((i + 1)); done
+                        cat "/proc/$BASHPID/schedstat" 2>/dev/null ); } 2>&1 )
+        st=$(printf '%s\n' "$out" | grep -E '^[0-9]+ [0-9]+ [0-9]+$' | tail -1)
+        t=$(printf '%s\n' "$out" | grep -E '^[0-9]+\.[0-9]+ [0-9]+\.[0-9]+ [0-9]+\.[0-9]+$' | tail -1)
+        [ -n "$t" ] || return 0
+        awk -v t="$t" 'BEGIN { split(t, a, " "); exit !(a[1] < 0.5) }' || break
+        n=$(( n * 4 ))
+    done
+    # Percent of the wall time the kernel accounts for: run time plus wait
+    # with schedstat, so a busy system does not count as a clock fault; CPU
+    # time alone without it, and then only when the system is not loaded.
+    pct=$(awk -v t="$t" -v st="$st" -v cpus="${THREADS:-1}" '
+        BEGIN {
+            split(t, a, " "); r = a[1]; c = a[2] + a[3]
+            if (r < 0.5) exit
+            # A kernel without schedstat data shows "0 0 0".
+            if (split(st, b, " ") == 3 && b[1] > 0) {
+                if (c / r > 1.5) printf "%d", c * 100 / r + 0.5
+                else printf "%d", (b[1] + b[2]) / 1e9 * 100 / r + 0.5
+                exit
+            }
+            getline l < "/proc/loadavg"; split(l, la, " ")
+            if (c / r < 0.5 && la[1] + 0 >= cpus) exit
+            printf "%d", c * 100 / r + 0.5
+        }')
+    case "$pct" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$pct" -lt 50 ] || [ "$pct" -gt 150 ]; then
+        CPU_TIMING_OFF="kernel CPU time ran at ${pct}% of the wall clock"
+        HASH_ELAPSED="-elapsed"
+    fi
+}
+
+cpu_wall_start() {
+    CPU_RTC0=$(rtc_seconds) || CPU_RTC0=""
+    CPU_WALL0=$(date +%s 2>/dev/null)
+}
+
+# 1 and a message in CPU_WALL_ERROR when the wall clock and the RTC disagree.
+CPU_WALL_ERROR=""
+cpu_wall_check() {
+    local rtc1 wall1 dr dw diff
+    CPU_WALL_ERROR=""
+    [ -n "$CPU_RTC0" ] && [ -n "$CPU_WALL0" ] || return 0
+    rtc1=$(rtc_seconds) || return 0
+    wall1=$(date +%s 2>/dev/null)
+    case "$wall1" in ''|*[!0-9]*) return 0 ;; esac
+    dr=$(( rtc1 - CPU_RTC0 )); dw=$(( wall1 - CPU_WALL0 ))
+    [ "$dr" -ge 0 ] || return 0
+    diff=$(( dw - dr )); [ "$diff" -lt 0 ] && diff=$(( -diff ))
+    [ "$diff" -le $(( 2 + dr / 10 )) ] && return 0
+    CPU_WALL_ERROR="system clock counted ${dw} s while the hardware clock (RTC) counted ${dr} s"
+    return 1
+}
+
 run_cpu_benchmark() {
     printf "Running CPU benchmark...\n"
     cpu_clock_start
+    cpu_wall_start
+    cpu_time_check
+    [ -n "$CPU_TIMING_OFF" ] &&
+        printf "Timing: %s; openssl times by the wall clock instead.\n" "$CPU_TIMING_OFF"
 
     local have_openssl="no" hash_single hash_multi
     command -v openssl >/dev/null 2>&1 && have_openssl="yes"
@@ -1913,6 +2034,14 @@ run_cpu_benchmark() {
             hash_multi=$(hash_score_multi)
         fi
         if [ -n "$hash_single" ] && [ "$hash_single" -gt 0 ] && \
+           [ -n "$hash_multi" ] && [ "$hash_multi" -gt 0 ] && ! cpu_wall_check; then
+            printf "CPU timing invalid: %s.\n" "$CPU_WALL_ERROR"
+            add_row "CPU Benchmark Results" "Error" "CPU timing invalid: $CPU_WALL_ERROR"
+            CPU_TIMING_OFF="${CPU_TIMING_OFF:-wall clock}"
+            cpu_clock_row
+            return 0
+        fi
+        if [ -n "$hash_single" ] && [ "$hash_single" -gt 0 ] && \
            [ -n "$hash_multi" ] && [ "$hash_multi" -gt 0 ]; then
             CPU_SCORE_SINGLE=$hash_single
             CPU_SCORE_MULTI=$hash_multi
@@ -1924,6 +2053,8 @@ run_cpu_benchmark() {
             done
             add_row "CPU Benchmark Results" "Multi Core" "$CPU_SCORE_MULTI"
             [ -n "$note" ] && add_row "CPU Benchmark Results" "Note" "$note"
+            [ -n "$CPU_TIMING_OFF" ] && add_row "CPU Benchmark Results" "Note" \
+                "Timed by wall clock: $CPU_TIMING_OFF (kernel clock calibration off)"
             cpu_clock_row
             return 0
         fi
@@ -1950,7 +2081,11 @@ run_cpu_benchmark() {
     end=$(date +%s%N 2>/dev/null || echo $(($(date +%s) * 1000000000)))
     multi=$(( (end - start) / 1000000 ))
 
-    if [ "$single" -gt 0 ] && [ "$multi" -gt 0 ]; then
+    if [ "$single" -gt 0 ] && [ "$multi" -gt 0 ] && ! cpu_wall_check; then
+        printf "CPU timing invalid: %s.\n" "$CPU_WALL_ERROR"
+        add_row "CPU Benchmark Results" "Error" "CPU timing invalid: $CPU_WALL_ERROR"
+        CPU_TIMING_OFF="${CPU_TIMING_OFF:-wall clock}"
+    elif [ "$single" -gt 0 ] && [ "$multi" -gt 0 ]; then
         # Fallback scoring only; largely reflects bash speed, so it is
         # approximate and not comparable to a calibrated run.
         CPU_SCORE_SINGLE=$(( LOOP_CAL_SINGLE / single ))
