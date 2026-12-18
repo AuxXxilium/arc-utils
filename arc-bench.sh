@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.23"
+VERSION="1.9.24"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -106,6 +106,9 @@ GPU_BENCH="yes"
 VOLUME="/volume1"
 JSON_OUT=""
 SUBMIT="no"
+# Set when this system cannot time a benchmark correctly: the results are
+# shown with a warning and never submitted.
+BENCH_INVALID=""
 USERNAME="Anonymous"
 
 # Interactive unless told otherwise. Resolved after parsing: passing any option
@@ -430,6 +433,7 @@ run_prompts() {
 # rather than up front because the answer depends on what the run produced.
 prompt_submit() {
     local answer input
+    [ -n "$BENCH_INVALID" ] && return
     [ "$SUBMIT" = "yes" ] && return
     if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
         printf "\nNo upload possible (jq and curl are required).\n"
@@ -1984,8 +1988,10 @@ run_cpu_benchmark() {
     cpu_clock_start
     cpu_wall_start
     cpu_time_check
-    [ -n "$CPU_TIMING_OFF" ] &&
-        printf "Timing: %s; openssl times by the wall clock instead.\n" "$CPU_TIMING_OFF"
+    if [ -n "$CPU_TIMING_OFF" ]; then
+        BENCH_INVALID="this system's kernel clock is off ($CPU_TIMING_OFF)"
+        printf "WARNING: %s. The results of this run are not correct.\n" "$BENCH_INVALID"
+    fi
 
     local have_openssl="no" hash_single hash_multi
     command -v openssl >/dev/null 2>&1 && have_openssl="yes"
@@ -2036,6 +2042,7 @@ run_cpu_benchmark() {
         if [ -n "$hash_single" ] && [ "$hash_single" -gt 0 ] && \
            [ -n "$hash_multi" ] && [ "$hash_multi" -gt 0 ] && ! cpu_wall_check; then
             printf "CPU timing invalid: %s.\n" "$CPU_WALL_ERROR"
+        BENCH_INVALID="the $CPU_WALL_ERROR"
             add_row "CPU Benchmark Results" "Error" "CPU timing invalid: $CPU_WALL_ERROR"
             CPU_TIMING_OFF="${CPU_TIMING_OFF:-wall clock}"
             cpu_clock_row
@@ -2081,6 +2088,7 @@ run_cpu_benchmark() {
 
     if [ "$single" -gt 0 ] && [ "$multi" -gt 0 ] && ! cpu_wall_check; then
         printf "CPU timing invalid: %s.\n" "$CPU_WALL_ERROR"
+        BENCH_INVALID="the $CPU_WALL_ERROR"
         add_row "CPU Benchmark Results" "Error" "CPU timing invalid: $CPU_WALL_ERROR"
         CPU_TIMING_OFF="${CPU_TIMING_OFF:-wall clock}"
     elif [ "$single" -gt 0 ] && [ "$multi" -gt 0 ]; then
@@ -2261,6 +2269,14 @@ fi
 
 SUBMITTED="no"
 SUBMIT_ERROR=""
+
+if [ -n "$BENCH_INVALID" ]; then
+    printf "\nWARNING: The results are not correct: %s.\n" "$BENCH_INVALID"
+    printf "They are not submitted. Times measured on this system are wrong, so its\n"
+    printf "scores and speeds cannot be compared with other systems.\n"
+    [ "$SUBMIT" = "yes" ] && SUBMIT_ERROR="not submitted: $BENCH_INVALID"
+    SUBMIT="no"
+fi
 
 if [ "$SUBMIT" = "yes" ]; then
     if ! command -v jq >/dev/null 2>&1; then
