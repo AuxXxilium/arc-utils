@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.22"
+VERSION="1.9.23"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -2053,8 +2053,6 @@ run_cpu_benchmark() {
             done
             add_row "CPU Benchmark Results" "Multi Core" "$CPU_SCORE_MULTI"
             [ -n "$note" ] && add_row "CPU Benchmark Results" "Note" "$note"
-            [ -n "$CPU_TIMING_OFF" ] && add_row "CPU Benchmark Results" "Note" \
-                "Timed by wall clock: $CPU_TIMING_OFF (kernel clock calibration off)"
             cpu_clock_row
             return 0
         fi
