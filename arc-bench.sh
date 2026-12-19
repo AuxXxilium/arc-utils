@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.24"
+VERSION="1.9.25"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -87,10 +87,6 @@ CPU_REF=390
 # fitting the damper on its own double-counts and puts wide CPUs ~33% low.
 MT_DIV=105
 MT_EXP=1.35
-
-# Fallback only, for boxes without openssl.
-LOOP_CAL_SINGLE=26000
-LOOP_CAL_MULTI=26000
 
 # The test video, from the commit that added it rather than from main, and
 # taken only with this checksum: ffmpeg parses it as root, so a file swapped on
@@ -160,6 +156,14 @@ while [ $# -gt 0 ]; do
         *)             printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+# Ignis has a benchmark of its own (System > Monitor > Benchmark, ignis-bench)
+# with what it needs; this script is made for DSM. A run on Ignis's host fell
+# back to the bash loop and sent its scores to the board (1.9.25).
+if [ -r /etc/ignis-version ] && [ "${LIST_GPUS_ONLY:-}" != "yes" ]; then
+    printf 'This is Ignis: use its own benchmark instead (System > Monitor > Benchmark).\n' >&2
+    exit 1
+fi
 
 # Prompting needs a terminal to prompt at: without one `read` returns
 # immediately at EOF, and the run would take every default in silence while
@@ -1465,19 +1469,6 @@ hash_score_multi() {
     cpu_score_from_raw $(( (sha + md5) / 2 )) "$THREADS"
 }
 
-# Arithmetic fallback, used only without a usable openssl figure. Two passes,
-# faster kept, which avoids needing taskset.
-cpu_loop_pass() {
-    local i=0 result start end
-    start=$(date +%s%N 2>/dev/null || echo $(($(date +%s) * 1000000000)))
-    while [ $i -lt 500000 ]; do
-        result=$((i * i * i / (i + 1)))
-        i=$((i + 1))
-    done
-    end=$(date +%s%N 2>/dev/null || echo $(($(date +%s) * 1000000000)))
-    echo $(( (end - start) / 1000000 ))
-}
-
 # ------------------------------------------------------- CPU core types (1.9.17)
 #
 # On a hybrid CPU (Intel P/E/LP E-cores, AMD Zen 5 + Zen 5c) one thread runs
@@ -2065,45 +2056,17 @@ run_cpu_benchmark() {
         fi
     fi
 
-    printf "Falling back to the arithmetic test (results are approximate).\n"
-    printf "Running single-core test...\n"
-    local a b single multi start end pids core
-    if [ "$pinned" = "yes" ]; then
-        a=$(pin_to_cpu "$pin"; cpu_loop_pass); b=$(pin_to_cpu "$pin"; cpu_loop_pass)
+    # No arithmetic fallback any more (1.9.25): the bash loop measured bash,
+    # not the CPU, and its scores reached the board. Without an openssl result
+    # there is no CPU score, and the run is not submitted.
+    if [ "$have_openssl" = "yes" ]; then
+        printf "CPU test failed: openssl gave no result.\n"
+        add_row "CPU Benchmark Results" "Error" "openssl gave no result"
+        BENCH_INVALID="${BENCH_INVALID:-openssl gave no CPU result}"
     else
-        a=$(cpu_loop_pass); b=$(cpu_loop_pass)
-    fi
-    single=$a; [ "$b" -lt "$a" ] && single=$b
-
-    printf "Running multi-core test (%s threads)...\n" "$THREADS"
-    start=$(date +%s%N 2>/dev/null || echo $(($(date +%s) * 1000000000)))
-    pids=""
-    for core in $(seq 1 "$THREADS"); do
-        ( cpu_loop_pass >/dev/null ) &
-        pids="$pids $!"
-    done
-    for core in $pids; do wait "$core" 2>/dev/null; done
-    end=$(date +%s%N 2>/dev/null || echo $(($(date +%s) * 1000000000)))
-    multi=$(( (end - start) / 1000000 ))
-
-    if [ "$single" -gt 0 ] && [ "$multi" -gt 0 ] && ! cpu_wall_check; then
-        printf "CPU timing invalid: %s.\n" "$CPU_WALL_ERROR"
-        BENCH_INVALID="the $CPU_WALL_ERROR"
-        add_row "CPU Benchmark Results" "Error" "CPU timing invalid: $CPU_WALL_ERROR"
-        CPU_TIMING_OFF="${CPU_TIMING_OFF:-wall clock}"
-    elif [ "$single" -gt 0 ] && [ "$multi" -gt 0 ]; then
-        # Fallback scoring only; largely reflects bash speed, so it is
-        # approximate and not comparable to a calibrated run.
-        CPU_SCORE_SINGLE=$(( LOOP_CAL_SINGLE / single ))
-        CPU_SCORE_MULTI=$(( LOOP_CAL_MULTI * THREADS / multi ))
-        [ "$CPU_SCORE_SINGLE" -le 0 ] && CPU_SCORE_SINGLE=1
-        [ "$CPU_SCORE_MULTI" -lt "$CPU_SCORE_SINGLE" ] && CPU_SCORE_MULTI=$CPU_SCORE_SINGLE
-        add_row "CPU Benchmark Results" "Single Core" "$CPU_SCORE_SINGLE"
-        add_row "CPU Benchmark Results" "Multi Core" "$CPU_SCORE_MULTI"
-        add_row "CPU Benchmark Results" "Note" "Approximate (openssl unavailable)"
-        [ -n "$note" ] && add_row "CPU Benchmark Results" "Note" "$note"
-    else
-        add_row "CPU Benchmark Results" "Error" "Benchmark timing failed"
+        printf "CPU test skipped: openssl is not installed.\n"
+        add_row "CPU Benchmark Results" "Error" "openssl is missing: install it to test the CPU"
+        BENCH_INVALID="${BENCH_INVALID:-openssl is missing, so the CPU was not tested}"
     fi
     cpu_clock_row
 }
