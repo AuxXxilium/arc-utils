@@ -1,5 +1,3 @@
-<center><img width="845" alt="arc_loader" src="https://github.com/AuxXxilium/arc/raw/page/docs/arc_loader.png?raw=true"></center>
-
 # These are Utilities for usage with Arc Loader / Xpenology
 
 ## Root login to DSM
