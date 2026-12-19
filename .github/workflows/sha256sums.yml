@@ -44,4 +44,21 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add SHA256SUMS
           git commit -m "SHA256SUMS: arc-bench.sh $(grep -m1 '^VERSION=' arc-bench.sh | cut -d'"' -f2), appinstaller [skip ci]"
-          git push
+          # Someone may have pushed meanwhile (a hand-made SHA256SUMS commit, or
+          # a newer arc-bench.sh with its own run queued behind this one): take
+          # main as it is now and write the list again from its files. If main
+          # already lists them correctly there is nothing to push.
+          for attempt in 1 2 3; do
+            git push && exit 0
+            git fetch origin main
+            git reset --hard origin/main
+            sha256sum arc-bench.sh appinstaller > SHA256SUMS
+            if git diff --quiet -- SHA256SUMS; then
+              echo "SHA256SUMS on main is already current"
+              exit 0
+            fi
+            git add SHA256SUMS
+            git commit -m "SHA256SUMS: arc-bench.sh $(grep -m1 '^VERSION=' arc-bench.sh | cut -d'"' -f2), appinstaller [skip ci]"
+          done
+          echo "could not push SHA256SUMS after 3 attempts"
+          exit 1
