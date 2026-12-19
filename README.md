@@ -13,12 +13,12 @@ sudo -i
 - Thanks to [@ohyeah521](https://github.com/ohyeah521) for the help
 
 Install & patch or activate the following apps on your Arc or Xpenology NAS:
-- Active Backup for Business (3.2.1-25059)
-- Active Backup for Business G Suite (2.2.6-14205)
-- Active Backup for Business Office 365 (2.6.1-14214)
+- Active Backup for Business (3.2.2-25554)
+- Active Backup for Business G Suite (2.3.0-14256)
+- Active Backup for Business Office 365 (3.0.0-14300)
 - Advanced Media Extensions (4.0.0-4025)
 - MailPlus Server (3.3.0-21523, 3.4.0-21566, 3.4.1-21569, 4.0.1-31663)
-- Surveillance Station (9.2.4-11880, 9.2.5-11979, 9.3.0-12143)
+- Surveillance Station (9.2.4-11880, 9.2.5-11979, 9.3.0-12143, 9.3.1-12277)
 - Surveillance Video Extension (1.1.0-0101)
 - AI Console (1.2.0-0480, 1.2.1-0483)
 
@@ -30,12 +30,10 @@ Patch the following apps on your Arc or Xpenology NAS (if installed):
 - Surveillance Station (9.2.4-11880) Default, and the DVA1622 (OpenVINO) build on a DVA1622
 - Surveillance Station (9.2.5-11979) Default, and the DVA3221 build on a DVA3221
 - Surveillance Station (9.3.0-12143) only Default
+- Surveillance Station (9.3.1-12277) only Default
 
 The DVA builds are offered only on DVA1622 / DVA3221; other models get the Default build.
-Surveillance Station 9.3.1-12277 (the current Package Center build) cannot be patched:
-its binaries are recompiled. When it is installed, the AppInstaller offers to replace it
-with 9.3.0-12143 (recordings and settings are kept). If an install is refused, it shows
-the reason Package Center gave.
+If an install is refused, it shows the reason Package Center gave.
 
 Surveillance Station and MailPlus Server are patched in place from embedded
 byte-patch manifests (no downloads); the original files are backed up first and
