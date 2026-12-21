@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.25"
+VERSION="1.9.26"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
@@ -1233,6 +1233,46 @@ gpu_uc_marks() {
     printf '%s' "${guc}${guc:+${huc:+ }}${huc}"
 }
 
+# Why an Intel or AMD GPU gave no result, as a short phrase for its row:
+# "not possible (<phrase>)". Taken from what is known about the card, in the
+# order the stack is built (driver, render node, access, firmware, VA-API),
+# and only then from ffmpeg's own error, mapped to a phrase. Only fixed words
+# come out: never a path, a serial or ffmpeg's text, and never "<n>x (...)".
+gpu_fail_reason() {
+    local slot="$1" vendor="$2" node="$3" err="$4"
+    case "$slot" in
+        *:*:*) ;;
+        *) slot="0000:${slot}" ;;
+    esac
+    if [ ! -e "/sys/bus/pci/devices/$slot/driver" ]; then
+        printf 'no GPU device: driver not loaded'; return
+    fi
+    if [ -z "$node" ] || [ ! -e "$node" ]; then
+        printf 'no render device'; return
+    fi
+    if [ ! -r "$node" ] || [ ! -w "$node" ]; then
+        printf 'no permission on the render device'; return
+    fi
+    case "$err" in
+        *[Pp]ermission\ denied*|*[Oo]peration\ not\ permitted*)
+            printf 'no permission on the render device'; return ;;
+    esac
+    if [ "$vendor" = "Intel" ]; then
+        case "$(gpu_uc_marks "$slot")" in
+            *✗*) printf 'GPU firmware not loaded'; return ;;
+        esac
+    fi
+    if [ "$has_vaapi" != "yes" ] && [ "$has_qsv" != "yes" ]; then
+        printf 'VA-API not available'; return
+    fi
+    case "$(printf '%s' "$err" | tr '[:upper:]' '[:lower:]')" in
+        *libva*|*vainitialize*|*"va display"*|*"vaapi connection"*|*"device creation failed"*|*_drv_video*|*"init failed"*)
+            printf 'VA-API not available' ;;
+        *)
+            printf 'encoder failed' ;;
+    esac
+}
+
 run_gpu_benchmark() {
     local bench_file
 
@@ -1265,7 +1305,7 @@ run_gpu_benchmark() {
     # Number identically named cards (#1, #2, ...) so their rows stay distinct
     # without exposing PCI slots.
     local -A name_count=() name_seen=()
-    local entry slot vendor model label node speed used_encoder note missing_pkg index=0
+    local entry slot vendor model label node speed used_encoder note missing_pkg gpu_err index=0
     local clock marks state state_key
     for entry in "${gpus[@]}"; do
         IFS='|' read -r slot vendor model <<< "$entry"
@@ -1284,7 +1324,7 @@ run_gpu_benchmark() {
 
         printf "Testing GPU %d/%d: %s\n" "$index" "${#gpus[@]}" "$label"
 
-        speed=""; used_encoder=""; note=""; missing_pkg=""
+        speed=""; used_encoder=""; note=""; missing_pkg=""; gpu_err=""
         node=$(render_node_for_slot "$slot")
         gpu_clock_start "$slot" "$vendor"
         gpu_detail_start "$slot" "$vendor"
@@ -1335,6 +1375,8 @@ run_gpu_benchmark() {
                     -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device va \
                     -i "$bench_file" -c:v h264_vaapi -global_quality 25 -an -sn -dn -f null -; then
                     speed="$FFMPEG_SPEED"; used_encoder="h264_vaapi"
+                else
+                    gpu_err="$FFMPEG_ERR"
                 fi
             fi
 
@@ -1351,6 +1393,8 @@ run_gpu_benchmark() {
                 fi
                 if [ -n "$FFMPEG_SPEED" ]; then
                     speed="$FFMPEG_SPEED"; used_encoder="h264_qsv"
+                elif [ -z "$gpu_err" ]; then
+                    gpu_err="$FFMPEG_ERR"
                 fi
             fi
 
@@ -1393,7 +1437,7 @@ run_gpu_benchmark() {
         elif [ "$note" = "no driver" ]; then
             gpu_no_result "$label" "not possible (no driver)"
         else
-            gpu_no_result "$label" "not possible"
+            gpu_no_result "$label" "not possible ($(gpu_fail_reason "$slot" "$vendor" "$node" "$gpu_err"))"
         fi
     done
 }
