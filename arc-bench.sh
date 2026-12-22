@@ -2142,13 +2142,17 @@ RAM=$(free -b 2>/dev/null | awk '/Mem:/ {printf "%.1fGB", $2/1024/1024/1024}')
 # which stores this row's value as it is, so the name goes in front of it.
 #
 # Arx writes its VERSION to /usr/arx, Arc to /usr/arc, so the file found says
-# which loader it is. Earlier Arx builds wrote /usr/arc/VERSION like Arc and
+# which loader it is. /usr/arc first, as Arc Control's loader-dir.lib.sh: Arx
+# moves an /usr/arc into /usr/arx and removes it on every boot, so an
+# /usr/arc/VERSION means Arc booted; a DSM moved from Arx to Arc keeps a stale
+# /usr/arx, and reading that first named the loader "Arx 2.0.16" on a box
+# running Arc 5.0.16. Earlier Arx builds wrote /usr/arc/VERSION like Arc and
 # only set LLABEL="ARX", so a /usr/arc file is still checked for that label.
 # Anything else counts as Arc, including a VERSION file with no LLABEL at all.
-if [ -r /usr/arx/VERSION ]; then
-    _lfile=/usr/arx/VERSION
-else
+if [ -r /usr/arc/VERSION ]; then
     _lfile=/usr/arc/VERSION
+else
+    _lfile=/usr/arx/VERSION
 fi
 _lversion=$(grep '^LVERSION=' "$_lfile" 2>/dev/null | awk -F= '{print $2}' | tr -d '"' | xargs)
 _llabel=$(grep '^LLABEL=' "$_lfile" 2>/dev/null | awk -F= '{print $2}' | tr -d '"' | xargs)
