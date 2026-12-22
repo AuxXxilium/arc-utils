@@ -25,7 +25,7 @@
 # given: a piped or redirected run can not answer a prompt, and a prompt that
 # goes unanswered there would hang the run rather than fail it.
 
-VERSION="1.9.26"
+VERSION="1.9.27"
 
 # cpu_display_name() - trim vendor boilerplate out of a CPU model name.
 #
