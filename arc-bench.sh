@@ -1276,6 +1276,16 @@ gpu_fail_reason() {
 run_gpu_benchmark() {
     local bench_file
 
+    local gpus=() gpu
+    while IFS= read -r gpu; do
+        [ -n "$gpu" ] && gpus+=("$gpu")
+    done < <(list_gpus)
+
+    if [ ${#gpus[@]} -eq 0 ]; then
+        gpu_no_result "Status" "No compatible GPU detected"
+        return
+    fi
+
     if ! command -v "$FFMPEG_BIN" >/dev/null 2>&1; then
         gpu_no_result "Status" "VCRT not found, skipped"
         return
@@ -1286,16 +1296,6 @@ run_gpu_benchmark() {
     has_nvenc=$(printf "%s" "$encoders" | grep -q "h264_nvenc" && echo yes || echo no)
     has_qsv=$(printf "%s" "$encoders" | grep -q "h264_qsv" && echo yes || echo no)
     has_vaapi=$(printf "%s" "$encoders" | grep -q "h264_vaapi" && echo yes || echo no)
-
-    local gpus=() gpu
-    while IFS= read -r gpu; do
-        [ -n "$gpu" ] && gpus+=("$gpu")
-    done < <(list_gpus)
-
-    if [ ${#gpus[@]} -eq 0 ]; then
-        gpu_no_result "Status" "No compatible GPU detected"
-        return
-    fi
 
     if ! bench_file=$(bench_file_path) || ! ensure_bench_file "$bench_file"; then
         gpu_no_result "Status" "Could not download the benchmark video, or it did not match its checksum"
